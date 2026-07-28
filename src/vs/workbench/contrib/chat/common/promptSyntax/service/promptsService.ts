@@ -118,6 +118,12 @@ export enum PromptsStorage {
 	extension = 'extension',
 	plugin = 'plugin',
 	builtIn = 'builtin',
+	/**
+	 * Served by a connected MCP server as a `skill://` resource, per the
+	 * Skills Extension convention. Backed by an `mcp-resource://` URI, so it
+	 * is read through `IFileService` like any other skill.
+	 */
+	mcp = 'mcp',
 }
 
 /**

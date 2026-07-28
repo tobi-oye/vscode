@@ -16,7 +16,7 @@ export const IAICustomizationWorkspaceService = createDecorator<IAICustomization
  * Extended storage type for AI Customization that includes built-in prompts
  * shipped with the application, alongside the core `PromptsStorage` values.
  */
-export type AICustomizationSource = 'local' | 'user' | 'extension' | 'plugin' | 'builtin';
+export type AICustomizationSource = 'local' | 'user' | 'extension' | 'plugin' | 'builtin' | 'mcp';
 
 export namespace AICustomizationSources {
 	export const local: AICustomizationSource = 'local';
@@ -24,6 +24,13 @@ export namespace AICustomizationSources {
 	export const extension: AICustomizationSource = 'extension';
 	export const plugin: AICustomizationSource = 'plugin';
 	export const builtin: AICustomizationSource = 'builtin';
+	/** Served by a connected MCP server as a `skill://` resource. */
+	export const mcp: AICustomizationSource = 'mcp';
+	/**
+	 * Sources the customization management editor offers. `mcp` is
+	 * deliberately absent: those items are read-only and live on a remote
+	 * server, so the editor's open/edit affordances do not apply to them.
+	 */
 	export const all: AICustomizationSource[] = [local, user, extension, plugin, builtin];
 }
 

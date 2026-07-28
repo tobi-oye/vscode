@@ -42,6 +42,8 @@ import { HookType } from '../hookTypes.js';
 import { HookSourceFormat, parseHooksFromFile } from '../hookCompatibility.js';
 import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
 import { IWorkspaceTrustManagementService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
+import { discoverSkillsFromServer } from '../../../../mcp/common/mcpSkillDiscovery.js';
+import { IMcpService } from '../../../../mcp/common/mcpTypes.js';
 import { IPathService } from '../../../../../services/path/common/pathService.js';
 import { getTarget, mapClaudeModels, mapClaudeTools } from '../languageProviders/promptFileAttributes.js';
 import { getCanonicalPluginCommandId, IAgentPlugin, IAgentPluginService } from '../../plugins/agentPluginService.js';
@@ -148,6 +150,7 @@ export class PromptsService extends Disposable implements IPromptsService {
 		@IPathService protected readonly pathService: IPathService,
 		@IAgentPluginService private readonly agentPluginService: IAgentPluginService,
 		@IWorkspaceTrustManagementService private readonly workspaceTrustService: IWorkspaceTrustManagementService,
+		@IMcpService private readonly mcpService: IMcpService,
 	) {
 		super();
 
@@ -915,6 +918,57 @@ export class PromptsService extends Disposable implements IPromptsService {
 
 		const discoveryInfo = await this.cachedSkills.get(token);
 		const result = this.skillsFromDiscoveryInfo(discoveryInfo);
+		result.push(...await this.findMcpAgentSkills(result, token));
+		return result;
+	}
+
+	/**
+	 * Skills served by connected MCP servers as `skill://` resources (the
+	 * Skills Extension convention), projected onto {@link IAgentSkill}.
+	 *
+	 * These join the filesystem-sourced skills on the same footing, which is
+	 * what the convention asks of hosts: same discovery surface, same loading
+	 * tool, same relative-path resolution. Loading needs no special casing —
+	 * each skill's `uri` is an `mcp-resource://` URI, so the existing skill
+	 * tool reads it through `IFileService` and the read becomes an MCP
+	 * `resources/read` call.
+	 *
+	 * Skills whose name collides with an already-discovered local skill are
+	 * dropped: local content is the more trusted of the two, and a server
+	 * must not be able to shadow a skill the user has on disk.
+	 */
+	private async findMcpAgentSkills(existing: readonly IAgentSkill[], token: CancellationToken): Promise<IAgentSkill[]> {
+		const servers = this.mcpService.servers.get();
+		if (!servers.length) {
+			return [];
+		}
+
+		const discovered = await Promise.all(
+			servers.map(server => discoverSkillsFromServer(server, this.logger, token)),
+		);
+		if (token.isCancellationRequested) {
+			return [];
+		}
+
+		const taken = new Set(existing.map(skill => skill.name));
+		const result: IAgentSkill[] = [];
+		for (const skill of discovered.flat()) {
+			if (taken.has(skill.name)) {
+				this.logger.trace(`[findAgentSkills] MCP skill "${skill.name}" shadowed by a local skill, skipping`);
+				continue;
+			}
+			taken.add(skill.name);
+			result.push({
+				uri: skill.uri,
+				storage: PromptsStorage.mcp,
+				name: this.sanitizeAgentSkillText(skill.name),
+				description: this.truncateAgentSkillDescription(skill.description, skill.uri),
+				// A server cannot opt its skills out of model invocation, and
+				// they are not addressable as `/name` slash commands.
+				disableModelInvocation: false,
+				userInvocable: false,
+			});
+		}
 		return result;
 	}
 
