@@ -45,6 +45,43 @@ suite('MCP Skill Discovery', () => {
 		});
 	});
 
+	suite('index entry shapes', () => {
+		// Verbatim excerpt of what https://huggingface.co/mcp actually serves
+		// at skill://index.json — the first real SEP-2640 server. Note there
+		// is no `type` discriminator, name/description are nested under
+		// `frontmatter`, and `digest` is present, all of which differ from
+		// the earlier draft shape.
+		const liveHuggingFaceEntry = {
+			url: 'skill://hf-cli/SKILL.md',
+			digest: 'sha256:a6b3fcf3bd0a6164aeda357f483295638cbaee54f56f0cec13462e647920ec37',
+			frontmatter: { name: 'hf-cli', description: 'Hugging Face Hub CLI.' },
+		};
+		const earlierDraftEntry = {
+			name: 'git-workflow',
+			type: 'skill-md',
+			description: 'Follow team Git conventions.',
+			url: 'skill://git-workflow/SKILL.md',
+		};
+
+		test('the live shape yields a usable name and description', () => {
+			assert.strictEqual(skillNameFromUri(liveHuggingFaceEntry.url), 'hf-cli');
+			const description = liveHuggingFaceEntry.frontmatter?.description ?? undefined;
+			assert.strictEqual(description, 'Hugging Face Hub CLI.');
+		});
+
+		test('the earlier draft shape still resolves', () => {
+			assert.strictEqual(skillNameFromUri(earlierDraftEntry.url), 'git-workflow');
+			const entry = earlierDraftEntry as { frontmatter?: { description?: string }; description?: string };
+			assert.strictEqual(entry.frontmatter?.description ?? entry.description, 'Follow team Git conventions.');
+		});
+
+		test('archive-only entries are not skill entry points', () => {
+			// Archive URIs appear in the live listing alongside SKILL.md ones
+			// and must not be mistaken for skills.
+			assert.strictEqual(skillNameFromUri('skill://hf-cloud-python-env-setup.tar.gz'), undefined);
+		});
+	});
+
 	suite('mcp-resource mapping', () => {
 		test('a discovered skill URI round trips back to the server URI', () => {
 			// Discovery hands `mcp-resource://` URIs to IFileService; this is

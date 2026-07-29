@@ -60,12 +60,34 @@ export interface IMcpDiscoveredSkill {
 	readonly server: IMcpServer;
 }
 
-/** Shape of an entry in the `skill://index.json` resource. */
+/**
+ * Shape of an entry in the `skill://index.json` resource.
+ *
+ * Two wire shapes exist in the wild and both are accepted:
+ *
+ *  - **Current** (as served by the Hugging Face MCP server): `url` plus a
+ *    nested `frontmatter` object carrying `name`/`description`, and a
+ *    `digest`. No `type` discriminator.
+ *  - **Earlier draft**: top-level `name`/`description` and a required
+ *    `type` of `"skill-md"` or `"mcp-resource-template"`, with `digest`
+ *    omitted.
+ *
+ * Reading `frontmatter` first and falling back to the top-level fields
+ * covers both without needing to detect a version.
+ */
 interface ISkillIndexEntry {
 	readonly name?: string;
 	readonly type?: string;
 	readonly description?: string;
 	readonly url?: string;
+	readonly digest?: string;
+	readonly frontmatter?: { readonly name?: string; readonly description?: string };
+	/**
+	 * Present on entries distributed only as an archive. Those have no
+	 * `url` to a `SKILL.md` and are skipped — unpacking a server-provided
+	 * archive is out of scope here.
+	 */
+	readonly archives?: readonly unknown[];
 }
 
 interface ISkillIndex {
@@ -154,12 +176,18 @@ export async function discoverSkillsFromServer(
 	// Index entries first: they carry the server's own description text and
 	// are the authoritative record of what it considers a skill.
 	for (const entry of index) {
-		if (entry.type === 'skill-md' && entry.url) {
-			add(entry.url, entry.description);
-		}
 		// `mcp-resource-template` entries describe a parameterized namespace
 		// rather than a concrete skill. They need the completion API to
-		// resolve, so they are not materialized here.
+		// resolve, so they are not materialized here. Entries with no `type`
+		// at all are concrete skills under the current wire shape.
+		if (entry.type === 'mcp-resource-template') {
+			continue;
+		}
+		// Archive-only entries carry no `SKILL.md` URL to read.
+		if (!entry.url) {
+			continue;
+		}
+		add(entry.url, entry.frontmatter?.description ?? entry.description);
 	}
 	for (const resource of listed) {
 		add(resource.uri, resource.description);
