@@ -42,7 +42,7 @@ import { HookType } from '../hookTypes.js';
 import { HookSourceFormat, parseHooksFromFile } from '../hookCompatibility.js';
 import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
 import { IWorkspaceTrustManagementService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
-import { discoverSkillsFromServer } from '../../../../mcp/common/mcpSkillDiscovery.js';
+import { discoverSkillsFromServer, IMcpDiscoveredSkill } from '../../../../mcp/common/mcpSkillDiscovery.js';
 import { IMcpService } from '../../../../mcp/common/mcpTypes.js';
 import { IPathService } from '../../../../../services/path/common/pathService.js';
 import { getTarget, mapClaudeModels, mapClaudeTools } from '../languageProviders/promptFileAttributes.js';
@@ -81,6 +81,13 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * Cached skill discovery info.
 	 */
 	private readonly cachedSkills: CachedPromise<IPromptDiscoveryInfo>;
+
+	/**
+	 * Cached MCP skill discovery, keyed by the set of connected server ids so
+	 * it is dropped when servers connect or disconnect.
+	 * See {@link discoverMcpSkillsCached}.
+	 */
+	private _mcpSkillsCache: { readonly key: string; readonly promise: Promise<readonly IMcpDiscoveredSkill[]> } | undefined;
 
 	/**
 	 * Cached instructions.
@@ -923,6 +930,58 @@ export class PromptsService extends Disposable implements IPromptsService {
 	}
 
 	/**
+	 * Discovers skills across all connected MCP servers, reusing the in-flight
+	 * or last-completed lookup while the connected set is unchanged.
+	 *
+	 * `findAgentSkills()` runs every time the model's context is recomputed,
+	 * and discovery costs two network round trips per server. Without this the
+	 * server sees a burst of duplicate `skill://index.json` and
+	 * `resources/list` calls for a single chat turn — the failure mode that
+	 * has already caused at least one MCP server operator to block a client.
+	 * The promise (not just its result) is cached so concurrent callers share
+	 * one lookup rather than each starting their own.
+	 *
+	 * No cancellation token is passed to the shared lookup: it is reused
+	 * across callers, so one caller cancelling must not poison it for others.
+	 */
+	private discoverMcpSkillsCached(): Promise<readonly IMcpDiscoveredSkill[]> {
+		const servers = this.mcpService.servers.get();
+		if (!servers.length) {
+			return Promise.resolve([]);
+		}
+
+		// The key includes each server's connection state, not just its id:
+		// a server that was not yet running when discovery first ran has no
+		// skills to report, and keying on the id alone would pin that empty
+		// result in place even after the user starts it.
+		const key = servers
+			.map(server => `${server.definition.id} ${server.connectionState.get().state}`)
+			.sort()
+			.join('\n');
+		const cached = this._mcpSkillsCache;
+		if (cached?.key === key) {
+			return cached.promise;
+		}
+
+		const promise = Promise.all(
+			servers.map(server => discoverSkillsFromServer(server, this.logger, CancellationToken.None)),
+		).then(
+			results => results.flat(),
+			err => {
+				// Do not cache a failure, so the next call retries.
+				if (this._mcpSkillsCache?.key === key) {
+					this._mcpSkillsCache = undefined;
+				}
+				this.logger.trace(`[findAgentSkills] MCP skill discovery failed: ${err}`);
+				return [];
+			},
+		);
+
+		this._mcpSkillsCache = { key, promise };
+		return promise;
+	}
+
+	/**
 	 * Skills served by connected MCP servers as `skill://` resources (the
 	 * Skills Extension convention), projected onto {@link IAgentSkill}.
 	 *
@@ -938,37 +997,66 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * must not be able to shadow a skill the user has on disk.
 	 */
 	private async findMcpAgentSkills(existing: readonly IAgentSkill[], token: CancellationToken): Promise<IAgentSkill[]> {
-		const servers = this.mcpService.servers.get();
-		if (!servers.length) {
-			return [];
-		}
-
-		const discovered = await Promise.all(
-			servers.map(server => discoverSkillsFromServer(server, this.logger, token)),
-		);
+		const discovered = await this.discoverMcpSkillsCached();
 		if (token.isCancellationRequested) {
 			return [];
 		}
+		if (!discovered.length) {
+			this.logger.info('[mcp-skills] no skills discovered from connected MCP servers');
+			return [];
+		}
+		// Grouped by server so provenance is legible when several are connected.
+		const byServer = new Map<string, string[]>();
+		for (const skill of discovered) {
+			const label = skill.server.definition.label;
+			const names = byServer.get(label);
+			if (names) {
+				names.push(skill.name);
+			} else {
+				byServer.set(label, [skill.name]);
+			}
+		}
+		for (const [label, names] of byServer) {
+			this.logger.info(`[mcp-skills] "${label}" served ${names.length} skill(s): ${names.join(', ')}`);
+		}
 
-		const taken = new Set(existing.map(skill => skill.name));
+		const taken = new Map(existing.map(skill => [skill.name, skill.pluginLabel]));
 		const result: IAgentSkill[] = [];
 		for (const skill of discovered.flat()) {
-			if (taken.has(skill.name)) {
-				this.logger.trace(`[findAgentSkills] MCP skill "${skill.name}" shadowed by a local skill, skipping`);
+			const serverLabel = skill.server.definition.label;
+			const claimedBy = taken.get(skill.name);
+			if (claimedBy !== undefined || taken.has(skill.name)) {
+				// Names are a flat namespace across every source, so two
+				// servers can both offer e.g. `deploy`. Log at info: the
+				// dropped skill is invisible to the user otherwise, and the
+				// collision is something they may need to resolve.
+				this.logger.info(`[mcp-skills] skill "${skill.name}" from "${serverLabel}" is shadowed by an existing skill${claimedBy ? ` from "${claimedBy}"` : ''} and will not be offered`);
 				continue;
 			}
-			taken.add(skill.name);
+			taken.set(skill.name, serverLabel);
 			result.push({
 				uri: skill.uri,
 				storage: PromptsStorage.mcp,
 				name: this.sanitizeAgentSkillText(skill.name),
 				description: this.truncateAgentSkillDescription(skill.description, skill.uri),
+				// Provenance: which server served this skill. The convention
+				// asks hosts to show the originating server when presenting a
+				// skill, and the `mcp-resource://` URI encodes only an opaque
+				// definition id.
+				pluginLabel: serverLabel,
 				// A server cannot opt its skills out of model invocation, and
 				// they are not addressable as `/name` slash commands.
 				disableModelInvocation: false,
 				userInvocable: false,
 			});
 		}
+		const withoutDescription = result.filter(skill => !skill.description).map(skill => skill.name);
+		if (withoutDescription.length) {
+			// A skill with no description is dropped later by the context
+			// computer, so surface it here rather than letting it vanish.
+			this.logger.info(`[mcp-skills] ${withoutDescription.length} skill(s) have no description and will not be offered: ${withoutDescription.join(', ')}`);
+		}
+		this.logger.info(`[mcp-skills] contributing ${result.length} skill(s) to agent skills`);
 		return result;
 	}
 

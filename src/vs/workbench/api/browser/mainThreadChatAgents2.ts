@@ -214,9 +214,7 @@ export class MainThreadChatAgents2 extends Disposable implements MainThreadChatA
 			case PromptsStorage.builtIn:
 				return 'builtin';
 			case PromptsStorage.mcp:
-				// MCP servers serve skills, not custom agents, so no agent
-				// ever carries this storage.
-				throw new Error('Custom agents cannot originate from an MCP server');
+				return 'mcp';
 		}
 	}
 
