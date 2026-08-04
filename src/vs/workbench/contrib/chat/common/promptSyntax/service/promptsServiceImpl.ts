@@ -42,7 +42,7 @@ import { HookType } from '../hookTypes.js';
 import { HookSourceFormat, parseHooksFromFile } from '../hookCompatibility.js';
 import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
 import { IWorkspaceTrustManagementService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
-import { discoverSkillsFromServer, IMcpDiscoveredSkill } from '../../../../mcp/common/mcpSkillDiscovery.js';
+import { discoverSkillsFromServer, IMcpDiscoveredSkill, isServerRunning } from '../../../../mcp/common/mcpSkillDiscovery.js';
 import { IMcpService } from '../../../../mcp/common/mcpTypes.js';
 import { IPathService } from '../../../../../services/path/common/pathService.js';
 import { getTarget, mapClaudeModels, mapClaudeTools } from '../languageProviders/promptFileAttributes.js';
@@ -1046,7 +1046,13 @@ export class PromptsService extends Disposable implements IPromptsService {
 
 		const discoveryInfo = await this.cachedSkills.get(token);
 		const result = this.skillsFromDiscoveryInfo(discoveryInfo);
-		result.push(...await this.findMcpAgentSkills(result, token));
+		// Same gate the filesystem skills pass through in
+		// `computeSkillDiscoveryInfo`. Managed customization lockdown means
+		// plugin-supplied customizations only, and a skill served by an MCP
+		// server is no more plugin-supplied than one on disk.
+		if (!this.areStandalonePromptFilesBlocked(PromptsType.skill)) {
+			result.push(...await this.findMcpAgentSkills(result, token));
+		}
 		return result;
 	}
 
@@ -1066,7 +1072,11 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * across callers, so one caller cancelling must not poison it for others.
 	 */
 	private discoverMcpSkillsCached(): Promise<readonly IMcpDiscoveredSkill[]> {
-		const servers = this.mcpService.servers.get();
+		// `IMcpService.servers` is every *configured* server, not the running
+		// ones, and `McpServer.callOn` starts a server as a side effect.
+		// Filtering here is what keeps recomputing the model's context from
+		// launching every MCP server the user has configured.
+		const servers = this.mcpService.servers.get().filter(isServerRunning);
 		if (!servers.length) {
 			return Promise.resolve([]);
 		}
@@ -1146,7 +1156,7 @@ export class PromptsService extends Disposable implements IPromptsService {
 		for (const skill of discovered.flat()) {
 			const serverLabel = skill.server.definition.label;
 			const claimedBy = taken.get(skill.name);
-			if (claimedBy !== undefined || taken.has(skill.name)) {
+			if (taken.has(skill.name)) {
 				// Names are a flat namespace across every source, so two
 				// servers can both offer e.g. `deploy`. Log at info: the
 				// dropped skill is invisible to the user otherwise, and the
