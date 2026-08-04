@@ -50,6 +50,7 @@ import { ChatModeKind } from '../../../common/constants.js';
 import { IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
 import { MockContextKeyService } from '../../../../../../platform/keybinding/test/common/mockKeybindingService.js';
 import { IAgentPlugin, IAgentPluginService } from '../../../common/plugins/agentPluginService.js';
+import { IMcpServer, IMcpService } from '../../../../mcp/common/mcpTypes.js';
 import { observableValue } from '../../../../../../base/common/observable.js';
 
 suite('ComputeAutomaticInstructions', () => {
@@ -201,6 +202,12 @@ suite('ComputeAutomaticInstructions', () => {
 		instaService.stub(IAgentPluginService, {
 			plugins: observableValue('testPlugins', []),
 			enablementModel: { readEnabled: () => 2 /* EnabledProfile */, setEnabled: () => { }, remove: () => { } },
+		});
+
+		// No MCP servers: skill discovery contributes nothing and every
+		// assertion below is about filesystem skills.
+		instaService.stub(IMcpService, {
+			servers: observableValue<readonly IMcpServer[]>('testMcpServers', []),
 		});
 
 		service = disposables.add(instaService.createInstance(PromptsService));
