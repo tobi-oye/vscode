@@ -5,7 +5,7 @@
 
 import * as assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
-import { MCP_SKILL_INDEX_URI, skillNameFromUri } from '../../common/mcpSkillDiscovery.js';
+import { skillNameFromUri } from '../../common/mcpSkillDiscovery.js';
 import { McpResourceURI } from '../../common/mcpTypes.js';
 
 suite('MCP Skill Discovery', () => {
@@ -18,8 +18,18 @@ suite('MCP Skill Discovery', () => {
 
 		test('takes the final segment of a nested skill path', () => {
 			// Per the convention the prefix is the server's organizational
-			// choice; only the last segment is the skill name.
+			// choice; only the last segment is the skill name. This is a real
+			// entry from the reference server, where the prefix is
+			// `dice-roller` and the skill is named `tabletop-dice`.
+			assert.strictEqual(skillNameFromUri('skill://dice-roller/tabletop-dice/SKILL.md'), 'tabletop-dice');
 			assert.strictEqual(skillNameFromUri('skill://acme/billing/refunds/SKILL.md'), 'refunds');
+		});
+
+		test('accepts schemes other than skill://', () => {
+			// "No scheme is privileged": a server may serve skills under a
+			// scheme native to its domain, and the structural constraints
+			// apply the same way.
+			assert.strictEqual(skillNameFromUri('github://owner/repo/skills/refunds/SKILL.md'), 'refunds');
 		});
 
 		test('rejects supporting files within a skill', () => {
@@ -29,56 +39,53 @@ suite('MCP Skill Discovery', () => {
 			assert.strictEqual(skillNameFromUri('skill://acme/billing/refunds/templates/email.md'), undefined);
 		});
 
-		test('rejects non-skill schemes', () => {
-			assert.strictEqual(skillNameFromUri('file:///tmp/git-workflow/SKILL.md'), undefined);
-			assert.strictEqual(skillNameFromUri('https://example.com/skills/x/SKILL.md'), undefined);
-		});
-
-		test('does not treat the well-known index as a skill', () => {
-			// `index.json` cannot collide with a skill name, and the index is
-			// an enumeration resource rather than a skill entry point.
-			assert.strictEqual(skillNameFromUri(MCP_SKILL_INDEX_URI), undefined);
+		test('rejects a URI with no scheme', () => {
+			assert.strictEqual(skillNameFromUri('/tmp/git-workflow/SKILL.md'), undefined);
 		});
 
 		test('rejects a bare SKILL.md with no skill path', () => {
 			assert.strictEqual(skillNameFromUri('skill:///SKILL.md'), undefined);
 		});
+
+		test('rejects a URI that is not a SKILL.md', () => {
+			assert.strictEqual(skillNameFromUri('skill://some-bundle.tar.gz'), undefined);
+		});
 	});
 
-	suite('index entry shapes', () => {
-		// Verbatim excerpt of what https://huggingface.co/mcp actually serves
-		// at skill://index.json — the first real SEP-2640 server. Note there
-		// is no `type` discriminator, name/description are nested under
-		// `frontmatter`, and `digest` is present, all of which differ from
-		// the earlier draft shape.
-		const liveHuggingFaceEntry = {
-			url: 'skill://hf-cli/SKILL.md',
-			digest: 'sha256:a6b3fcf3bd0a6164aeda357f483295638cbaee54f56f0cec13462e647920ec37',
-			frontmatter: { name: 'hf-cli', description: 'Hugging Face Hub CLI.' },
-		};
-		const earlierDraftEntry = {
-			name: 'git-workflow',
-			type: 'skill-md',
-			description: 'Follow team Git conventions.',
-			url: 'skill://git-workflow/SKILL.md',
+	suite('skills/list entries', () => {
+		// Verbatim entries from the reference server at
+		// olaservo-skills-over-mcp-demo.hf.space, trimmed to the fields
+		// discovery reads. Shapes the current SEP defines: `uri` (not `url`),
+		// verbatim frontmatter, and a complete per-file `resources` set.
+		const listedEntry = {
+			uri: 'skill://dice-roller/tabletop-dice/SKILL.md',
+			frontmatter: {
+				name: 'tabletop-dice',
+				description: 'Roll dice for tabletop games using standard dice notation.',
+				metadata: { author: 'skills-over-mcp-ig', version: '0.1' },
+			},
+			resources: [
+				{ uri: 'skill://dice-roller/tabletop-dice/SKILL.md', digest: 'sha256:8f36e5f93fd8fcf5207b0cfbb6478a8fce1ac7637cfe2aa9eba0a464c8e05654' },
+				{ uri: 'skill://dice-roller/tabletop-dice/references/dice-notation.md', digest: 'sha256:f564684c27526e7d9e26536c6a65894e60891d00d133684975274f30c2127bc3' },
+			],
 		};
 
-		test('the live shape yields a usable name and description', () => {
-			assert.strictEqual(skillNameFromUri(liveHuggingFaceEntry.url), 'hf-cli');
-			const description = liveHuggingFaceEntry.frontmatter?.description ?? undefined;
-			assert.strictEqual(description, 'Hugging Face Hub CLI.');
+		test('the entry uri and its frontmatter name agree', () => {
+			// The SEP ties the final path segment to the frontmatter name, so
+			// discovery can warn when a server breaks it.
+			assert.strictEqual(skillNameFromUri(listedEntry.uri), listedEntry.frontmatter.name);
 		});
 
-		test('the earlier draft shape still resolves', () => {
-			assert.strictEqual(skillNameFromUri(earlierDraftEntry.url), 'git-workflow');
-			const entry = earlierDraftEntry as { frontmatter?: { description?: string }; description?: string };
-			assert.strictEqual(entry.frontmatter?.description ?? entry.description, 'Follow team Git conventions.');
+		test('supporting files are addressed under the skill path, not as skills', () => {
+			const supporting = listedEntry.resources[1].uri;
+			assert.strictEqual(skillNameFromUri(supporting), undefined);
+			assert.ok(supporting.startsWith('skill://dice-roller/tabletop-dice/'));
 		});
 
-		test('archive-only entries are not skill entry points', () => {
-			// Archive URIs appear in the live listing alongside SKILL.md ones
-			// and must not be mistaken for skills.
-			assert.strictEqual(skillNameFromUri('skill://hf-cloud-python-env-setup.tar.gz'), undefined);
+		test('frontmatter carries author metadata through verbatim', () => {
+			// The listing is a verbatim copy, so fields beyond name and
+			// description survive for hosts that understand them.
+			assert.strictEqual(listedEntry.frontmatter.metadata.version, '0.1');
 		});
 	});
 
@@ -99,6 +106,17 @@ suite('MCP Skill Discovery', () => {
 				assert.strictEqual(back.definitionId, 'fixture-server');
 				assert.strictEqual(back.resourceURL.toString(), skillUri);
 			}
+		});
+
+		test('the skill name is the parent directory of the mapped SKILL.md', () => {
+			// The skill tool recovers a name from the mapped URI by taking the
+			// basename of its parent, so the mapping has to keep the final
+			// skill-path segment as a directory.
+			const def = { label: 'Fixture', id: 'fixture-server' };
+			const mapped = McpResourceURI.fromServer(def, 'skill://acme/billing/refunds/SKILL.md');
+
+			const parent = mapped.path.slice(0, mapped.path.lastIndexOf('/'));
+			assert.strictEqual(parent.slice(parent.lastIndexOf('/') + 1), 'refunds');
 		});
 	});
 });
