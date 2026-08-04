@@ -65,7 +65,7 @@ declare module 'vscode' {
 		readonly supportedTypes?: readonly ChatSessionCustomizationType[];
 	}
 
-	export type ChatSessionCustomizationSource = 'local' | 'user' | 'extension' | 'plugin' | 'builtin';
+	export type ChatSessionCustomizationSource = 'local' | 'user' | 'extension' | 'plugin' | 'builtin' | 'mcp';
 
 	/**
 	 * Represents a single customization item reported by a provider.
