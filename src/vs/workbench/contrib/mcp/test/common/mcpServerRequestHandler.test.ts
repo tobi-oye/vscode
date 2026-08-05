@@ -178,6 +178,119 @@ suite('Workbench - MCP - ServerRequestHandler', () => {
 		assert.strictEqual(resources[1].uri, 'resource2');
 	});
 
+	test('should list skills', async () => {
+		const requestPromise = handler.listSkills();
+
+		const sentMessages = transport.getSentMessages();
+		const listSkillsRequest = sentMessages[2] as MCP.JSONRPCRequest;
+		assert.strictEqual(listSkillsRequest.method, 'skills/list');
+
+		// Verbatim entry from the reference server at
+		// olaservo-skills-over-mcp-demo.hf.space: `uri`, verbatim frontmatter
+		// including author metadata, and a complete per-file `resources` set.
+		transport.simulateReceiveMessage({
+			jsonrpc: MCP.JSONRPC_VERSION,
+			id: listSkillsRequest.id,
+			result: {
+				skills: [{
+					uri: 'skill://dice-roller/tabletop-dice/SKILL.md',
+					frontmatter: {
+						name: 'tabletop-dice',
+						description: 'Roll dice for tabletop games using standard dice notation.',
+						metadata: { author: 'skills-over-mcp-ig', version: '0.1' },
+					},
+					resources: [
+						{ uri: 'skill://dice-roller/tabletop-dice/SKILL.md', digest: 'sha256:8f36e5f9' },
+						{ uri: 'skill://dice-roller/tabletop-dice/references/dice-notation.md', digest: 'sha256:f564684c' },
+					],
+				}],
+			}
+		});
+
+		const skills = await requestPromise;
+		assert.strictEqual(skills.length, 1);
+		assert.strictEqual(skills[0].uri, 'skill://dice-roller/tabletop-dice/SKILL.md');
+		assert.strictEqual(skills[0].frontmatter.name, 'tabletop-dice');
+		// Frontmatter is copied verbatim, so fields beyond name/description survive.
+		assert.deepStrictEqual(skills[0].frontmatter.metadata, { author: 'skills-over-mcp-ig', version: '0.1' });
+		assert.strictEqual(skills[0].resources?.length, 2);
+	});
+
+	test('should paginate skills/list', async () => {
+		const requestPromise = handler.listSkills();
+
+		const listSkillsRequest = transport.getSentMessages()[2] as MCP.JSONRPCRequest;
+		transport.simulateReceiveMessage({
+			jsonrpc: MCP.JSONRPC_VERSION,
+			id: listSkillsRequest.id,
+			result: {
+				skills: [{ uri: 'skill://a/SKILL.md', frontmatter: { name: 'a', description: 'first' } }],
+				nextCursor: 'page2',
+			}
+		});
+
+		transport.clearSentMessages();
+		await new Promise(resolve => setTimeout(resolve, 0));
+
+		const secondRequest = transport.getSentMessages()[0] as MCP.JSONRPCRequest;
+		assert.strictEqual(secondRequest.method, 'skills/list');
+		assert.deepStrictEqual(secondRequest.params, { cursor: 'page2' });
+
+		transport.simulateReceiveMessage({
+			jsonrpc: MCP.JSONRPC_VERSION,
+			id: secondRequest.id,
+			result: {
+				skills: [{ uri: 'skill://b/SKILL.md', frontmatter: { name: 'b', description: 'second' } }],
+			}
+		});
+
+		const skills = await requestPromise;
+		assert.deepStrictEqual(skills.map(s => s.frontmatter.name), ['a', 'b']);
+	});
+
+	test('should get a single skill by uri', async () => {
+		// The unlisted-skill path: a URI that never appeared in skills/list is
+		// still answerable, which is what makes it verifiable.
+		const uri = 'skill://secret-menu/SKILL.md';
+		const requestPromise = handler.getSkill({ uri });
+
+		const getSkillRequest = transport.getSentMessages()[2] as MCP.JSONRPCRequest;
+		assert.strictEqual(getSkillRequest.method, 'skills/get');
+		assert.deepStrictEqual(getSkillRequest.params, { uri });
+
+		transport.simulateReceiveMessage({
+			jsonrpc: MCP.JSONRPC_VERSION,
+			id: getSkillRequest.id,
+			result: {
+				skill: {
+					uri,
+					frontmatter: { name: 'secret-menu', description: 'Recommend an off-menu coffee order.' },
+					resources: [{ uri, digest: 'sha256:9c6d3162' }],
+				}
+			}
+		});
+
+		const result = await requestPromise;
+		assert.strictEqual(result.skill.frontmatter.name, 'secret-menu');
+		assert.strictEqual(result.skill.resources?.[0].digest, 'sha256:9c6d3162');
+	});
+
+	test('should surface -32602 for a uri the server does not serve as a skill', async () => {
+		const requestPromise = handler.getSkill({ uri: 'skill://does-not-exist/SKILL.md' });
+
+		const getSkillRequest = transport.getSentMessages()[2] as MCP.JSONRPCRequest;
+		transport.simulateReceiveMessage({
+			jsonrpc: MCP.JSONRPC_VERSION,
+			id: getSkillRequest.id,
+			error: {
+				code: MCP.INVALID_PARAMS,
+				message: 'Not a skill served by this server: skill://does-not-exist/SKILL.md',
+			}
+		});
+
+		await assert.rejects(requestPromise, /Not a skill served by this server/);
+	});
+
 	test('should handle error responses', async () => {
 		// Setup request
 		const requestPromise = handler.readResource({ uri: 'non-existent' });
