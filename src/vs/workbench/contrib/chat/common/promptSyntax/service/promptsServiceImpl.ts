@@ -1066,7 +1066,12 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * across callers, so one caller cancelling must not poison it for others.
 	 */
 	private discoverMcpSkillsCached(): Promise<readonly IMcpDiscoveredSkill[]> {
-		const servers = this.mcpService.servers.get();
+		// The MCP service is not registered in every context this service is
+		// constructed in (several tests instantiate it with a minimal service
+		// collection). Skills served over MCP are an additive source, so their
+		// absence degrades to "no MCP skills" rather than failing the whole
+		// `findAgentSkills()` call.
+		const servers = this.mcpService?.servers.get() ?? [];
 		if (!servers.length) {
 			return Promise.resolve([]);
 		}
