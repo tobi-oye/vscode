@@ -1072,11 +1072,18 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * across callers, so one caller cancelling must not poison it for others.
 	 */
 	private discoverMcpSkillsCached(): Promise<readonly IMcpDiscoveredSkill[]> {
-		// `IMcpService.servers` is every *configured* server, not the running
-		// ones, and `McpServer.callOn` starts a server as a side effect.
-		// Filtering here is what keeps recomputing the model's context from
-		// launching every MCP server the user has configured.
-		const servers = this.mcpService.servers.get().filter(isServerRunning);
+		// The MCP service is not registered in every context this service is
+		// constructed in (several tests instantiate it with a minimal service
+		// collection). Skills served over MCP are an additive source, so their
+		// absence degrades to "no MCP skills" rather than failing the whole
+		// `findAgentSkills()` call.
+		//
+		// `IMcpService.servers` is then every *configured* server, not the
+		// running ones, and `McpServer.callOn` starts a server as a side
+		// effect. Filtering on connection state is what keeps recomputing the
+		// model's context from launching every MCP server the user has
+		// configured.
+		const servers = (this.mcpService?.servers.get() ?? []).filter(isServerRunning);
 		if (!servers.length) {
 			return Promise.resolve([]);
 		}
