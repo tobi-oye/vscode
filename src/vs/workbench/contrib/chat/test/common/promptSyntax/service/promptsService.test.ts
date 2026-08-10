@@ -56,6 +56,7 @@ import { HookType } from '../../../../common/promptSyntax/hookTypes.js';
 import { IContextKeyChangeEvent, IContextKeyService } from '../../../../../../../platform/contextkey/common/contextkey.js';
 import { MockContextKeyService } from '../../../../../../../platform/keybinding/test/common/mockKeybindingService.js';
 import { IAgentPlugin, IAgentPluginAgent, IAgentPluginCommand, IAgentPluginHook, IAgentPluginInstruction, IAgentPluginMcpServerDefinition, IAgentPluginService, IAgentPluginSkill } from '../../../../common/plugins/agentPluginService.js';
+import { IMcpServer, IMcpService } from '../../../../../mcp/common/mcpTypes.js';
 import { PluginFormat } from '../../../../../../../platform/agentPlugins/common/pluginParsers.js';
 import { IWorkspaceTrustManagementService } from '../../../../../../../platform/workspace/common/workspaceTrust.js';
 import { COPILOT_ALLOW_MANAGED_HOOKS_ONLY_CONFIG, COPILOT_STRICT_PLUGIN_ONLY_CUSTOMIZATION_CONFIG } from '../../../../../../../platform/policy/common/copilotManagedSettings.js';
@@ -212,6 +213,12 @@ suite('PromptsService', () => {
 		instaService.stub(IAgentPluginService, {
 			plugins: testPluginsObservable,
 			enablementModel: { readEnabled: () => 2 /* EnabledProfile */, setEnabled: () => { }, remove: () => { } },
+		});
+
+		// No MCP servers: skill discovery contributes nothing and every
+		// assertion below is about filesystem skills.
+		instaService.stub(IMcpService, {
+			servers: observableValue<readonly IMcpServer[]>('testMcpServers', []),
 		});
 
 		service = disposables.add(instaService.createInstance(PromptsService));

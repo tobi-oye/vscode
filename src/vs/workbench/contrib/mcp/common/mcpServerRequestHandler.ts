@@ -226,7 +226,7 @@ export class McpServerRequestHandler extends Disposable {
 	 * @param timeoutMs Optional timeout in milliseconds
 	 * @returns A promise that resolves with the response
 	 */
-	private async sendRequest<T extends MCP.ClientRequest, R extends MCP.ServerResult>(
+	private async sendRequest<T extends MCP.ClientRequest | MCP.ProposedClientRequest, R extends MCP.ServerResult | MCP.ProposedServerResult>(
 		request: Pick<T, 'params' | 'method'>,
 		token: CancellationToken = CancellationToken.None
 	): Promise<R> {
@@ -263,7 +263,7 @@ export class McpServerRequestHandler extends Disposable {
 	 * @param token Cancellation token
 	 * @returns Promise with all items combined
 	 */
-	private async *sendRequestPaginated<T extends MCP.PaginatedRequest & MCP.ClientRequest, R extends MCP.PaginatedResult, I>(method: T['method'], getItems: (result: R) => I[], initialParams?: Omit<T['params'], 'jsonrpc' | 'id'>, token: CancellationToken = CancellationToken.None): AsyncIterable<I[]> {
+	private async *sendRequestPaginated<T extends MCP.PaginatedRequest & (MCP.ClientRequest | MCP.ProposedClientRequest), R extends MCP.PaginatedResult, I>(method: T['method'], getItems: (result: R) => I[], initialParams?: Omit<T['params'], 'jsonrpc' | 'id'>, token: CancellationToken = CancellationToken.None): AsyncIterable<I[]> {
 		let nextCursor: MCP.Cursor | undefined = undefined;
 
 		do {
@@ -467,6 +467,35 @@ export class McpServerRequestHandler extends Disposable {
 	 */
 	readResource(params: MCP.ReadResourceRequest['params'], token?: CancellationToken): Promise<MCP.ReadResourceResult> {
 		return this.sendRequest<MCP.ReadResourceRequest, MCP.ReadResourceResult>({ method: 'resources/read', params }, token);
+	}
+
+	/**
+	 * List the skills a server serves (Skills Extension, SEP-2640).
+	 *
+	 * The listing may be empty or partial by design — a server with a large,
+	 * generated or otherwise unenumerable catalog returns what it can — so an
+	 * empty result does not mean the server has no skills.
+	 */
+	listSkills(params?: MCP.ListSkillsRequest['params'], token?: CancellationToken): Promise<MCP.SkillEntry[]> {
+		return Iterable.asyncToArrayFlat(this.listSkillsIterable(params, token));
+	}
+
+	/**
+	 * List the skills a server serves (iterable)
+	 */
+	listSkillsIterable(params?: MCP.ListSkillsRequest['params'], token?: CancellationToken): AsyncIterable<MCP.SkillEntry[]> {
+		return this.sendRequestPaginated<MCP.ListSkillsRequest, MCP.ListSkillsResult, MCP.SkillEntry>('skills/list', result => result.skills, params, token);
+	}
+
+	/**
+	 * Get a single skill's entry by the URI of its `SKILL.md`.
+	 *
+	 * Answers for every skill the server serves, including ones absent from
+	 * `skills/list`, and errors with -32602 for a URI it does not serve as a
+	 * skill.
+	 */
+	getSkill(params: MCP.GetSkillRequest['params'], token?: CancellationToken): Promise<MCP.GetSkillResult> {
+		return this.sendRequest<MCP.GetSkillRequest, MCP.GetSkillResult>({ method: 'skills/get', params }, token);
 	}
 
 	/**
