@@ -8,6 +8,7 @@ import type { ITelemetryService } from '../../telemetry/common/telemetry.js';
 import { TelemetryTrustedValue } from '../../telemetry/common/telemetryUtils.js';
 import { hash } from '../../../base/common/hash.js';
 import { AgentSession } from '../common/agentService.js';
+import type { SessionMode } from '../common/agentHostSchema.js';
 import type { ErrorInfo, MessageAttachment, SessionInputRequestKind, ToolDefinition } from '../common/state/protocol/state.js';
 import { isAhpChatChannel, isSubagentChatUri, isSubagentSession, parseRequiredSessionUriFromChatUri, type ISessionWithDefaultChat } from '../common/state/sessionState.js';
 import type { ToolInvokedResult } from './agentHostToolCallTracker.js';
@@ -15,6 +16,26 @@ import { multiplexProperties, type IAgentHostRestrictedTelemetry, type IAgentHos
 import type { AgentHostClientType } from '../common/agentHostClientInfo.js';
 
 export type AgentHostUserMessageSentSource = 'direct' | 'queued';
+
+export interface IAgentHostExecutionModeChangedEvent {
+	provider: string;
+	agentSessionId: string;
+	isSubagentSession: boolean;
+	previousMode: SessionMode;
+	newMode: SessionMode;
+	turnCount: number;
+}
+
+export type IAgentHostExecutionModeChangedClassification = {
+	provider: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The provider handling the agent host session.' };
+	agentSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The agent host session identifier.' };
+	isSubagentSession: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether the mode change belongs to a subagent session.' };
+	previousMode: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The previous agent host execution mode.' };
+	newMode: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The new agent host execution mode.' };
+	turnCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Number of completed turns in the agent host chat.' };
+	owner: 'amunger';
+	comment: 'Reports agent host execution mode changes.';
+};
 
 export interface IAgentHostUserMessageSentEvent {
 	provider: string;
@@ -122,6 +143,7 @@ export interface IAgentHostTurnCompletedReport {
 	result: AgentHostTurnResult;
 	model: string | undefined;
 	modelTelemetryKind: AgentHostModelTelemetryKind | undefined;
+	modelSelectionKind: AgentHostModelSelectionKind;
 	permissionLevel: string | undefined;
 	failure: IAgentHostTurnFailure | undefined;
 }
@@ -129,40 +151,195 @@ export interface IAgentHostTurnCompletedReport {
 export interface IAgentHostToolInvokedReport {
 	provider: string;
 	session: string;
+	turnId: string;
 	toolId: string;
 	toolSourceKind: string;
 	result: ToolInvokedResult;
-	invocationTimeMs: number;
+	invocationTimeMs?: number;
+	resultSizeInCharacters: number;
+	model: string | undefined;
+	modelTelemetryKind: AgentHostModelTelemetryKind | undefined;
 }
 
+export interface IAgentHostAskQuestionsToolInvokedEvent {
+	requestId: string;
+	questionCount: number;
+	answeredCount: number;
+	skippedCount: number;
+	freeTextCount: number;
+	recommendedAvailableCount: number;
+	recommendedSelectedCount: number;
+	duration: number;
+	provider: string;
+	agentSessionId: string;
+	isSubagentSession: boolean;
+}
+
+export type IAgentHostAskQuestionsToolInvokedClassification = {
+	requestId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The id of the current request turn.' };
+	questionCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The total number of questions asked' };
+	answeredCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of questions that were answered' };
+	skippedCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of questions that were skipped' };
+	freeTextCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of questions answered with free text input' };
+	recommendedAvailableCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of questions that had a recommended option' };
+	recommendedSelectedCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of questions where the user selected the recommended option' };
+	duration: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'The total time in milliseconds to complete all questions' };
+	provider: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The provider handling the agent host session.' };
+	agentSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The agent host session identifier.' };
+	isSubagentSession: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether the questions belong to a subagent session.' };
+	owner: 'digitarald';
+	comment: 'Tracks usage of the AskQuestions tool for agent clarifications';
+};
+
+export interface IAgentHostAskQuestionsToolInvokedReport {
+	provider: string;
+	session: string;
+	requestId: string;
+	questionCount: number;
+	answeredCount: number;
+	skippedCount: number;
+	freeTextCount: number;
+	recommendedAvailableCount: number;
+	recommendedSelectedCount: number;
+	duration: number;
+}
+
+type AgentHostToolCallResponseType = 'success' | 'cancelled' | 'failed';
+
+export interface IAgentHostToolCallDetailsEvent {
+	provider: string;
+	agentSessionId: string;
+	isSubagentSession: boolean;
+	conversationId: string;
+	requestId: string;
+	responseType: AgentHostToolCallResponseType;
+	toolCounts: string;
+	model: string | undefined;
+	numRequests: number;
+	turnIndex: number;
+	turnDuration: number;
+	messageCharLen: number | undefined;
+	availableToolCount: number;
+	totalToolCalls: number;
+	parallelToolCallRounds: number;
+	parallelToolCallsTotal: number;
+}
+
+export type IAgentHostToolCallDetailsClassification = {
+	provider: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The provider handling the agent host session.' };
+	agentSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The agent host session identifier.' };
+	isSubagentSession: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether the tool-call aggregate belongs to a subagent session.' };
+	conversationId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The identifier of the current chat conversation.' };
+	requestId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The identifier of the current turn request.' };
+	responseType: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the turn completed successfully, was cancelled, or failed.' };
+	toolCounts: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The number of times each tool was requested during the turn.' };
+	model: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The model used for the final model call in the turn, when known.' };
+	numRequests: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of model-call rounds in the turn.' };
+	turnIndex: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The zero-based turn ordinal within the agent host session.' };
+	turnDuration: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'The elapsed time in milliseconds for the turn.' };
+	messageCharLen: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of characters in the user message, when known.' };
+	availableToolCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of tools offered to the model.' };
+	totalToolCalls: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The total number of tool calls requested during the turn.' };
+	parallelToolCallRounds: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of model-call rounds containing multiple tool calls.' };
+	parallelToolCallsTotal: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The number of tool calls belonging to parallel tool-call rounds.' };
+	owner: 'roblourens';
+	comment: 'Records aggregate information about tool calls during an agent host turn.';
+};
+
 export interface IAgentHostToolCallDetailsReport {
+	provider: string;
 	session: string;
 	turnId: string;
 	clientType: AgentHostClientType;
 	model: string | undefined;
-	responseType: string;
+	responseType: AgentHostToolCallResponseType;
 	/** Count of invocations keyed by tool name, across all rounds in the turn. */
 	toolCounts: Record<string, number>;
 	/** Names of the tools offered to the model for this turn. */
 	availableTools: readonly string[];
 	/** Number of model-call rounds in the turn, including the final tool-free response round (matches the extension's `toolCallRounds.length`). */
 	numRequests: number;
+	turnIndex: number;
+	turnDuration: number;
+	messageCharLen: number | undefined;
 	totalToolCalls: number;
 	parallelToolCallRounds: number;
 	parallelToolCallsTotal: number;
 }
 
+export interface IAgentHostToolApprovalReport {
+	provider: string;
+	session: string;
+	turnId: string;
+	toolId: string;
+	toolSourceKind: string;
+	confirmKind: AgentHostToolApprovalConfirmKind;
+	confirmationNotNeededReason: string | undefined;
+	requestUnsandboxedExecution: boolean | undefined;
+}
+
+type AgentHostToolApprovalConfirmKind = 'userAction' | 'setting' | 'confirmationNotNeeded' | 'denied';
+
+export interface IAgentHostToolApprovalEvent {
+	provider: string;
+	agentSessionId: string;
+	isSubagentSession: boolean;
+	chatSessionId: string;
+	requestId: string;
+	toolId: string;
+	toolExtensionId: string | undefined;
+	toolSourceKind: string;
+	confirmKind: AgentHostToolApprovalConfirmKind;
+	settingId: string | undefined;
+	lmServiceScope: string | undefined;
+	customButtonKind: string | undefined;
+	confirmationNotNeededReason: string | undefined;
+	sandboxWrapped: boolean | undefined;
+	requestUnsandboxedExecution: boolean | undefined;
+}
+
+export type IAgentHostToolApprovalClassification = {
+	provider: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The provider handling the agent host session.' };
+	agentSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The agent host session identifier.' };
+	isSubagentSession: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Whether the tool approval belongs to a subagent session.' };
+	chatSessionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The ID of the chat session that the tool was used within, if applicable.' };
+	requestId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The ID of the chat request turn that this tool approval is associated with, if available.' };
+	toolId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The ID of the tool used.' };
+	toolExtensionId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The extension that contributed the tool.' };
+	toolSourceKind: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The source kind of the tool.' };
+	confirmKind: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'How the confirmation was resolved (userAction, setting, confirmationNotNeeded, denied).' };
+	settingId: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'When confirmKind is setting, the configuration id that auto-approved the tool.' };
+	lmServiceScope: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'When confirmKind is lmServicePerTool, the scope (session/workspace/profile).' };
+	customButtonKind: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'When the user clicked a custom button on the confirmation widget, whether the button represents approve or deny semantics.' };
+	confirmationNotNeededReason: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'When confirmKind is confirmationNotNeeded, a stable identifier for why the tool did not require confirmation.' };
+	sandboxWrapped: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'For terminal tool calls, whether this specific invocation runs inside the agent terminal sandbox.' };
+	requestUnsandboxedExecution: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'For terminal tool calls, whether the model requested to bypass the sandbox for this invocation.' };
+	owner: 'roblourens';
+	comment: 'Provides insight into how tool confirmations are resolved (user action vs. auto-approval) in agent host sessions.';
+};
+
 export interface IAgentHostAutoModeRouterDecisionReport {
 	session: string;
 	turnId: string;
+	clientType: AgentHostClientType;
 	chosenModel: string;
 	predictedLabel: string | undefined;
 	confidence: number | undefined;
 	candidateModels: readonly string[] | undefined;
 	categoryScores: Readonly<Record<string, number | undefined>> | undefined;
+	routingMethod: string | undefined;
+	availableModels: readonly string[] | undefined;
+	fallback: boolean | undefined;
+	fallbackReason: string | undefined;
+	stickyOverride: boolean | undefined;
+	routerLatencyMs: number | undefined;
+	endToEndLatencyMs: number | undefined;
+	chosenShortfall: number | undefined;
+	hasImage: boolean | undefined;
 }
 
 export interface IAgentHostSkillContentReadReport {
+	clientType: AgentHostClientType;
 	/** The skill name. */
 	name: string;
 	/** Path to the SKILL.md file. */
@@ -181,6 +358,7 @@ export type AgentHostRepoInfoResult = 'success' | 'filesChanged' | 'diffTooLarge
 
 export interface IAgentHostRepoInfoReport {
 	telemetryMessageId: string;
+	clientType: AgentHostClientType;
 	location: 'begin' | 'end';
 	remoteUrl: string;
 	repoId: string;
@@ -264,6 +442,16 @@ export interface IAgentHostStalledToolCallCompletedReport {
 	timeAfterStallMs: number;
 }
 
+function toTelemetryModel(model: string | undefined, modelTelemetryKind: AgentHostModelTelemetryKind | undefined): string | TelemetryTrustedValue<string> | undefined {
+	if (model === undefined) {
+		return undefined;
+	}
+	if (modelTelemetryKind === 'trusted') {
+		return new TelemetryTrustedValue(model);
+	}
+	return modelTelemetryKind === 'byok' ? 'byokModel' : 'unknown';
+}
+
 export class AgentHostTelemetryReporter {
 
 	constructor(private readonly _telemetryService: ITelemetryService) { }
@@ -272,6 +460,17 @@ export class AgentHostTelemetryReporter {
 	private get _restricted(): IAgentHostRestrictedTelemetry | undefined {
 		const ts = this._telemetryService as Partial<IAgentHostRestrictedTelemetry>;
 		return typeof ts.sendEnhancedGHTelemetryEvent === 'function' ? ts as IAgentHostRestrictedTelemetry : undefined;
+	}
+
+	executionModeChanged(provider: string, session: string, previousMode: SessionMode, newMode: SessionMode, turnCount: number): void {
+		this._telemetryService.publicLog2<IAgentHostExecutionModeChangedEvent, IAgentHostExecutionModeChangedClassification>('agentHost.executionModeChanged', {
+			provider,
+			agentSessionId: AgentSession.id(session),
+			isSubagentSession: isSubagentSession(session),
+			previousMode,
+			newMode,
+			turnCount,
+		});
 	}
 
 	userMessageSent(provider: string, clientType: AgentHostClientType, session: string, sessionState: ISessionWithDefaultChat | undefined, source: AgentHostUserMessageSentSource, attachments: readonly MessageAttachment[] | undefined): void {
@@ -379,36 +578,53 @@ export class AgentHostTelemetryReporter {
 	}
 
 	/**
-	 * Mirrors the Copilot extension's restricted `toolCallDetailsExternal` / `toolCallDetailsInternal`
-	 * events (`chatParticipantTelemetry.ts` -> `sendToolCallingTelemetry`) — the per-turn tool-call
-	 * aggregate. The extension emits it once at the end of a turn's tool-calling loop; the agent host
-	 * accumulates the same counts across the turn's `assistant.message` rounds and emits on turn
-	 * completion. The tool-definition token count, per-round token/char counts, invalid-round count,
-	 * and turn index (the extension emits it only as a non-landing measurement) are not surfaced at the
-	 * AH turn boundary and are omitted. Like the extension, this fires for every turn that had tools
-	 * available — even one that made no tool calls (empty `toolCounts`) — and no-ops only when no tools
-	 * were offered.
-	 *
-	 * @param report The per-turn tool-call aggregate.
+	 * Emits the local-compatible tool-call aggregate on standard and restricted telemetry channels.
 	 */
 	async toolCallDetails(report: IAgentHostToolCallDetailsReport): Promise<void> {
-		const restricted = this._restricted;
-		if (!restricted || report.availableTools.length === 0) {
+		if (report.availableTools.length === 0) {
 			return;
 		}
 		const session = isAhpChatChannel(report.session) ? parseRequiredSessionUriFromChatUri(report.session) : report.session;
+		const conversationId = AgentSession.id(session);
+		const toolCounts = JSON.stringify(report.toolCounts);
+		this._telemetryService.publicLog2<IAgentHostToolCallDetailsEvent, IAgentHostToolCallDetailsClassification>('toolCallDetails', {
+			provider: report.provider,
+			agentSessionId: conversationId,
+			isSubagentSession: isSubagentSession(session),
+			conversationId,
+			requestId: report.turnId,
+			responseType: report.responseType,
+			toolCounts,
+			model: report.model,
+			numRequests: report.numRequests,
+			turnIndex: report.turnIndex,
+			turnDuration: report.turnDuration,
+			messageCharLen: report.messageCharLen,
+			availableToolCount: report.availableTools.length,
+			totalToolCalls: report.totalToolCalls,
+			parallelToolCallRounds: report.parallelToolCallRounds,
+			parallelToolCallsTotal: report.parallelToolCallsTotal,
+		});
+
+		const restricted = this._restricted;
+		if (!restricted) {
+			return;
+		}
 		const properties = await multiplexProperties({
-			conversationId: AgentSession.id(session),
+			conversationId,
 			requestId: report.turnId,
 			messageId: report.turnId,
 			initiatorClientType: report.clientType,
 			responseType: report.responseType,
 			...(report.model ? { model: report.model } : {}),
-			toolCounts: JSON.stringify(report.toolCounts),
+			toolCounts,
 			availableTools: JSON.stringify(report.availableTools),
 		});
 		const measurements = {
 			numRequests: report.numRequests,
+			turnIndex: report.turnIndex,
+			turnDuration: report.turnDuration,
+			...(report.messageCharLen !== undefined ? { messageCharLen: report.messageCharLen } : {}),
 			availableToolCount: report.availableTools.length,
 			totalToolCalls: report.totalToolCalls,
 			parallelToolCallRounds: report.parallelToolCallRounds,
@@ -418,11 +634,30 @@ export class AgentHostTelemetryReporter {
 		restricted.sendInternalMSFTTelemetryEvent('toolCallDetailsInternal', properties, measurements);
 	}
 
-	/**
-	 * Emits the subset of the extension's restricted `automode.routerDecisionRestricted` event
-	 * available from the SDK's `session.auto_mode_resolved` event. Router-only fields that the SDK
-	 * does not expose are omitted rather than synthesized.
-	 */
+	/** Emits the workbench-compatible tool-approval telemetry from the agent host on the standard telemetry channel. */
+	toolApproval(report: IAgentHostToolApprovalReport): void {
+		const session = isAhpChatChannel(report.session) ? parseRequiredSessionUriFromChatUri(report.session) : report.session;
+		const agentSessionId = AgentSession.id(session);
+		this._telemetryService.publicLog2<IAgentHostToolApprovalEvent, IAgentHostToolApprovalClassification>('chat.toolApproval', {
+			provider: report.provider,
+			agentSessionId,
+			isSubagentSession: isSubagentSession(session),
+			chatSessionId: agentSessionId,
+			requestId: report.turnId,
+			toolId: report.toolId,
+			toolExtensionId: undefined,
+			toolSourceKind: report.toolSourceKind,
+			confirmKind: report.confirmKind,
+			settingId: undefined,
+			lmServiceScope: undefined,
+			customButtonKind: undefined,
+			confirmationNotNeededReason: report.confirmationNotNeededReason,
+			sandboxWrapped: undefined,
+			requestUnsandboxedExecution: report.requestUnsandboxedExecution,
+		});
+	}
+
+	/** Emits the extension's restricted `automode.routerDecisionRestricted` event from authoritative SDK fields. */
 	autoModeRouterDecision(report: IAgentHostAutoModeRouterDecisionReport): void {
 		const restricted = this._restricted;
 		if (!restricted) {
@@ -436,16 +671,27 @@ export class AgentHostTelemetryReporter {
 		const properties = {
 			conversationId: AgentSession.id(report.session),
 			vscodeRequestId: report.turnId,
+			initiatorClientType: report.clientType,
 			...(report.predictedLabel !== undefined ? { predictedLabel: report.predictedLabel } : {}),
+			...(report.routingMethod !== undefined ? { routingMethod: report.routingMethod } : {}),
+			...(report.fallback !== undefined ? { fallback: String(report.fallback) } : {}),
+			...(report.fallbackReason !== undefined ? { fallbackReason: report.fallbackReason } : {}),
 			candidateModel: candidateModels[0] ?? '',
 			chosenModel: report.chosenModel,
 			candidateModels: JSON.stringify(candidateModels),
+			...(report.availableModels !== undefined ? { availableModels: JSON.stringify(report.availableModels) } : {}),
+			...(report.stickyOverride !== undefined ? { stickyOverrideStr: String(report.stickyOverride) } : {}),
+			...(report.hasImage !== undefined ? { hasImage: String(report.hasImage) } : {}),
 			...(scoreKeys.length > 0 ? {
 				[isBinary ? 'binaryScores' : 'hydraScores']: JSON.stringify(categoryScores),
 			} : {}),
 		};
 		const measurements = {
 			...(report.confidence !== undefined ? { confidence: report.confidence } : {}),
+			...(report.routerLatencyMs !== undefined ? { latencyMs: report.routerLatencyMs } : {}),
+			...(report.endToEndLatencyMs !== undefined ? { e2eLatencyMs: report.endToEndLatencyMs } : {}),
+			...(report.stickyOverride !== undefined ? { stickyOverride: report.stickyOverride ? 1 : 0 } : {}),
+			...(report.chosenShortfall !== undefined ? { chosenShortfall: report.chosenShortfall } : {}),
 			...(categoryScores.needs_reasoning !== undefined ? { scoreNeedsReasoning: categoryScores.needs_reasoning } : {}),
 			...(categoryScores.no_reasoning !== undefined ? { scoreNoReasoning: categoryScores.no_reasoning } : {}),
 		};
@@ -475,6 +721,7 @@ export class AgentHostTelemetryReporter {
 		// never emit a `skillExtensionVersion` without a corresponding `skillExtensionId`.
 		const skillExtensionVersion = report.pluginName ? (report.pluginVersion ?? '') : '';
 		const plaintextProps = {
+			initiatorClientType: report.clientType,
 			skillName: report.name,
 			skillPath: report.path,
 			skillExtensionId: report.pluginName ?? '',
@@ -483,6 +730,7 @@ export class AgentHostTelemetryReporter {
 			skillContentHash: contentHash,
 		};
 		restricted.sendGHTelemetryEvent('skillContentRead', {
+			initiatorClientType: report.clientType,
 			skillNameHash: String(hash(report.name)),
 			skillExtensionIdHash: report.pluginName ? String(hash(report.pluginName)) : '',
 			skillExtensionVersion,
@@ -499,6 +747,7 @@ export class AgentHostTelemetryReporter {
 			return;
 		}
 		const properties = {
+			initiatorClientType: report.clientType,
 			remoteUrl: report.remoteUrl,
 			repoId: report.repoId,
 			repoType: report.repoType,
@@ -529,11 +778,7 @@ export class AgentHostTelemetryReporter {
 
 	turnCompleted(report: IAgentHostTurnCompletedReport): void {
 		const session = isAhpChatChannel(report.session) ? parseRequiredSessionUriFromChatUri(report.session) : report.session;
-		const model = report.model === undefined
-			? undefined
-			: report.modelTelemetryKind === 'trusted'
-				? new TelemetryTrustedValue(report.model)
-				: report.modelTelemetryKind === 'byok' ? 'byokModel' : 'unknown';
+		const model = toTelemetryModel(report.model, report.modelTelemetryKind);
 		this._telemetryService.publicLog2<IAgentHostTurnCompletedEvent, IAgentHostTurnCompletedClassification>('agentHost.turnCompleted', {
 			provider: report.provider,
 			agentSessionId: AgentSession.id(session),
@@ -542,7 +787,7 @@ export class AgentHostTelemetryReporter {
 			totalTime: report.totalTime,
 			result: report.result,
 			model,
-			modelSelectionKind: report.model === undefined ? 'default' : report.model === 'auto' ? 'auto' : 'explicit',
+			modelSelectionKind: report.modelSelectionKind,
 			permissionLevel: report.permissionLevel,
 			errorType: report.failure?.error.errorType,
 			failureStage: report.failure?.stage,
@@ -575,6 +820,26 @@ export class AgentHostTelemetryReporter {
 			toolSourceKind: report.toolSourceKind,
 			invocationTimeMs: report.invocationTimeMs,
 			provider: report.provider,
+			resultSizeInCharacters: report.resultSizeInCharacters,
+			turnId: report.turnId,
+			model: toTelemetryModel(report.model, report.modelTelemetryKind),
+		});
+	}
+
+	askQuestionsToolInvoked(report: IAgentHostAskQuestionsToolInvokedReport): void {
+		const session = isAhpChatChannel(report.session) ? parseRequiredSessionUriFromChatUri(report.session) : report.session;
+		this._telemetryService.publicLog2<IAgentHostAskQuestionsToolInvokedEvent, IAgentHostAskQuestionsToolInvokedClassification>('askQuestionsToolInvoked', {
+			requestId: report.requestId,
+			questionCount: report.questionCount,
+			answeredCount: report.answeredCount,
+			skippedCount: report.skippedCount,
+			freeTextCount: report.freeTextCount,
+			recommendedAvailableCount: report.recommendedAvailableCount,
+			recommendedSelectedCount: report.recommendedSelectedCount,
+			duration: report.duration,
+			provider: report.provider,
+			agentSessionId: AgentSession.id(session),
+			isSubagentSession: isSubagentChatUri(report.session) || isSubagentSession(session),
 		});
 	}
 

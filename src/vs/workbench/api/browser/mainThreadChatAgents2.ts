@@ -213,6 +213,8 @@ export class MainThreadChatAgents2 extends Disposable implements MainThreadChatA
 				return 'plugin';
 			case PromptsStorage.builtIn:
 				return 'builtin';
+			case PromptsStorage.mcp:
+				return 'mcp';
 		}
 	}
 

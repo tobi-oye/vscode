@@ -60,6 +60,33 @@ export const enum SkillStorage {
 	Internal = 'internal',
 	Personal = 'personal',
 	Workspace = 'workspace',
+	/** Served by a connected MCP server, per the Skills Extension (SEP-2640). */
+	Mcp = 'mcp',
+}
+
+/**
+ * Scheme under which MCP resources are exposed to `IFileService`. A skill
+ * served at `skill://<skill-path>/SKILL.md` reaches us as
+ * `mcp-resource://<server>/skill/<skill-path>/SKILL.md`.
+ */
+const MCP_RESOURCE_SCHEME = 'mcp-resource';
+
+/**
+ * The skill root for an MCP-served `SKILL.md`, or `undefined` if the URI is
+ * not one.
+ *
+ * Anchors on the `SKILL.md` suffix rather than trying to locate a root inside
+ * an arbitrary path: for a supporting file there is no way to tell from the
+ * URI alone where the skill root sits, since the server's organizational
+ * prefix and the file's own path both use `/`. Callers that need to resolve a
+ * supporting file should carry the root down from the `SKILL.md` that
+ * referenced it.
+ */
+function skillRootFromMcpResourceUri(uri: URI): URI | undefined {
+	if (uri.scheme !== MCP_RESOURCE_SCHEME || !uri.path.endsWith('/SKILL.md')) {
+		return undefined;
+	}
+	return extUriBiasedIgnorePathCase.dirname(uri);
 }
 
 export interface ISkillInfo {
@@ -287,6 +314,21 @@ export class CustomInstructionsService extends Disposable implements ICustomInst
 										const skillFolderUri = extUriBiasedIgnorePathCase.joinPath(locationUri, skillName);
 										return { skillName, skillFolderUri, storage: SkillStorage.Workspace };
 									}
+								}
+							}
+						}
+
+						// Check MCP-served skills. These have no folder on disk to
+						// match against, but the convention fixes their shape:
+						// the `SKILL.md` sits at the skill root and the final
+						// path segment of that root is the skill name, so both
+						// fall out of the URI without a registry lookup.
+						if (uri.scheme === MCP_RESOURCE_SCHEME) {
+							const skillFolderUri = skillRootFromMcpResourceUri(uri);
+							if (skillFolderUri) {
+								const skillName = extUriBiasedIgnorePathCase.basename(skillFolderUri);
+								if (skillName) {
+									return { skillName, skillFolderUri, storage: SkillStorage.Mcp };
 								}
 							}
 						}

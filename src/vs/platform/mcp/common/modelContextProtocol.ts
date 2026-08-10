@@ -14,7 +14,73 @@
  */
 export namespace MCP {
 
-	// Nothing, yet
+	/**
+	 * Skills Extension — SEP-2640.
+	 * https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2640
+	 *
+	 * Declaring this extension commits a server to `skills/list` and
+	 * `skills/get`. `resources/directory/read` is gated separately behind the
+	 * `directoryRead` setting and is not implemented here yet.
+	 */
+	export const SKILLS_EXTENSION_NAME = 'io.modelcontextprotocol/skills';
+
+	export interface SkillsExtensionCapability {
+		/** Server implements `resources/directory/read`. Defaults to false. */
+		directoryRead?: boolean;
+	}
+
+	/** One file of a skill, with the digest a host verifies its content against. */
+	export interface SkillResourceRef {
+		uri: string;
+		/** `sha256:{64 lowercase hex}`. */
+		digest: string;
+	}
+
+	/**
+	 * A skill entry, as returned by both `skills/list` and `skills/get`.
+	 *
+	 * `frontmatter` is the skill's `SKILL.md` YAML frontmatter copied verbatim,
+	 * so `name` and `description` are always present but other author-supplied
+	 * fields pass through untouched.
+	 *
+	 * `resources` is a complete enumeration of the skill's files. It is omitted
+	 * only for dynamically generated skills, which cannot publish stable
+	 * digests and therefore cannot be content-bound.
+	 */
+	export interface SkillEntry {
+		uri: string;
+		frontmatter: { name: string; description: string;[key: string]: unknown };
+		resources?: SkillResourceRef[];
+	}
+
+	export interface ListSkillsRequest extends PaginatedRequest {
+		method: 'skills/list';
+	}
+
+	export interface ListSkillsResult extends PaginatedResult {
+		skills: SkillEntry[];
+	}
+
+	export interface GetSkillRequest extends Request {
+		method: 'skills/get';
+		params: {
+			/** URI of the skill's `SKILL.md`. */
+			uri: string;
+		};
+	}
+
+	export interface GetSkillResult extends Result {
+		skill: SkillEntry;
+	}
+
+	/**
+	 * Requests and results defined by proposals rather than by the vendored
+	 * schema. `ClientRequest` and `ServerResult` are closed unions generated
+	 * from that schema, so proposed methods cannot be added to them; the
+	 * request-sending generics accept these alongside instead.
+	 */
+	export type ProposedClientRequest = ListSkillsRequest | GetSkillRequest;
+	export type ProposedServerResult = ListSkillsResult | GetSkillResult;
 
 }
 

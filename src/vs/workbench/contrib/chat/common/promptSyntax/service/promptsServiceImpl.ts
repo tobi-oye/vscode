@@ -10,9 +10,9 @@ import { ParseError, parse as parseJSONC } from '../../../../../../base/common/j
 import { getParseErrorMessage } from '../../../../../../base/common/jsonErrorMessages.js';
 import { Disposable, DisposableStore, IDisposable, MutableDisposable } from '../../../../../../base/common/lifecycle.js';
 import { StopWatch } from '../../../../../../base/common/stopwatch.js';
-import { autorun, IReader } from '../../../../../../base/common/observable.js';
+import { autorun, IReader, observableFromEvent } from '../../../../../../base/common/observable.js';
 import { ResourceMap, ResourceSet } from '../../../../../../base/common/map.js';
-import { basename, dirname, isEqual } from '../../../../../../base/common/resources.js';
+import { basename, dirname, isEqual, joinPath } from '../../../../../../base/common/resources.js';
 import { URI } from '../../../../../../base/common/uri.js';
 import { OffsetRange } from '../../../../../../editor/common/core/ranges/offsetRange.js';
 import { type ITextModel } from '../../../../../../editor/common/model.js';
@@ -29,7 +29,7 @@ import { ITelemetryService } from '../../../../../../platform/telemetry/common/t
 import { IUserDataProfileService } from '../../../../../services/userDataProfile/common/userDataProfile.js';
 import { IVariableReference } from '../../chatModes.js';
 import { PromptsConfig } from '../config/config.js';
-import { AGENT_MD_FILENAME, CLAUDE_CONFIG_FOLDER, CLAUDE_LOCAL_MD_FILENAME, CLAUDE_MD_FILENAME, COPILOT_CONFIG_FOLDER, COPILOT_CUSTOM_INSTRUCTIONS_FILENAME, getCleanPromptName, getSkillFolderName, GITHUB_CONFIG_FOLDER, IResolvedPromptSourceFolder, isInClaudeRulesFolder } from '../config/promptFileLocations.js';
+import { AGENT_MD_FILENAME, CLAUDE_CONFIG_FOLDER, CLAUDE_LOCAL_MD_FILENAME, CLAUDE_MD_FILENAME, COPILOT_CONFIG_FOLDER, COPILOT_CUSTOM_INSTRUCTIONS_FILENAME, DICTATION_INSTRUCTIONS_FILENAME, getCleanPromptName, getSkillFolderName, GITHUB_CONFIG_FOLDER, IResolvedPromptSourceFolder, isInClaudeRulesFolder, VOICE_INSTRUCTIONS_FILENAME } from '../config/promptFileLocations.js';
 import { PROMPT_LANGUAGE_ID, PromptFileSource, PromptsType, Target, getPromptsTypeForLanguageId } from '../promptTypes.js';
 import { IWorkspaceInstructionFile, PromptFilesLocator } from '../utils/promptFilesLocator.js';
 import { evaluateApplyToPattern, PromptFileParser, ParsedPromptFile, PromptHeaderAttributes } from '../promptFileParser.js';
@@ -42,12 +42,18 @@ import { HookType } from '../hookTypes.js';
 import { HookSourceFormat, parseHooksFromFile } from '../hookCompatibility.js';
 import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
 import { IWorkspaceTrustManagementService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
+import { discoverSkillsFromServer, IMcpDiscoveredSkill, isServerRunning } from '../../../../mcp/common/mcpSkillDiscovery.js';
+import { IMcpService } from '../../../../mcp/common/mcpTypes.js';
 import { IPathService } from '../../../../../services/path/common/pathService.js';
 import { getTarget, mapClaudeModels, mapClaudeTools } from '../languageProviders/promptFileAttributes.js';
 import { getCanonicalPluginCommandId, IAgentPlugin, IAgentPluginService } from '../../plugins/agentPluginService.js';
 import { isContributionEnabled } from '../../enablement.js';
 import { assertNever } from '../../../../../../base/common/assert.js';
 import { ExtensionPromptFileService } from './extensionPromptFileService.js';
+import { COPILOT_ALLOW_MANAGED_HOOKS_ONLY_CONFIG, COPILOT_STRICT_PLUGIN_ONLY_CUSTOMIZATION_CONFIG } from '../../../../../../platform/policy/common/copilotManagedSettings.js';
+import { isPromptTypeBlocked, StrictPluginOnlyCustomization } from '../../customizationLockdown.js';
+import { isAgentPluginForceEnabledByPolicy } from '../../plugins/agentPluginEnablement.js';
+import { ChatConfiguration } from '../../constants.js';
 
 /**
  * Provides prompt services.
@@ -79,6 +85,13 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * Cached skill discovery info.
 	 */
 	private readonly cachedSkills: CachedPromise<IPromptDiscoveryInfo>;
+
+	/**
+	 * Cached MCP skill discovery, keyed by the set of connected server ids so
+	 * it is dropped when servers connect or disconnect.
+	 * See {@link discoverMcpSkillsCached}.
+	 */
+	private _mcpSkillsCache: { readonly key: string; readonly promise: Promise<readonly IMcpDiscoveredSkill[]> } | undefined;
 
 	/**
 	 * Cached instructions.
@@ -148,6 +161,7 @@ export class PromptsService extends Disposable implements IPromptsService {
 		@IPathService protected readonly pathService: IPathService,
 		@IAgentPluginService private readonly agentPluginService: IAgentPluginService,
 		@IWorkspaceTrustManagementService private readonly workspaceTrustService: IWorkspaceTrustManagementService,
+		@IMcpService private readonly mcpService: IMcpService,
 	) {
 		super();
 
@@ -159,6 +173,15 @@ export class PromptsService extends Disposable implements IPromptsService {
 
 		this.extensionPromptFiles = this._register(this.instantiationService.createInstance(ExtensionPromptFileService));
 		const onDidChangeExtensionPromptFiles = this.extensionPromptFiles.onDidChange;
+		const onDidChangeCustomizationLockdown = Event.filter(this.configurationService.onDidChangeConfiguration,
+			e => e.affectsConfiguration(COPILOT_STRICT_PLUGIN_ONLY_CUSTOMIZATION_CONFIG) || e.affectsConfiguration(COPILOT_ALLOW_MANAGED_HOOKS_ONLY_CONFIG));
+		this._register(onDidChangeCustomizationLockdown(() => {
+			this.cachedFileLocations[PromptsType.agent] = undefined;
+			this.cachedFileLocations[PromptsType.skill] = undefined;
+			this.cachedFileLocations[PromptsType.hook] = undefined;
+			this.cachedFileLocations[PromptsType.instructions] = undefined;
+			this._onDidChangeAgentInstructions.fire();
+		}));
 
 		// Invalidate the cached file location list whenever an extension contribution
 		// or provider for the same type changes (or its `when` re-evaluates).
@@ -175,6 +198,7 @@ export class PromptsService extends Disposable implements IPromptsService {
 				Event.filter(this.configurationService.onDidChangeConfiguration, e => e.affectsConfiguration(PromptsConfig.USE_CHAT_HOOKS)),
 				Event.filter(onDidChangeExtensionPromptFiles, e => e.type === PromptsType.agent),
 				Event.filter(this._onDidPluginPromptFilesChange.event, t => t === PromptsType.agent),
+				onDidChangeCustomizationLockdown,
 				this.workspaceTrustService.onDidChangeTrust,
 			)
 		));
@@ -187,7 +211,8 @@ export class PromptsService extends Disposable implements IPromptsService {
 				Event.filter(modelChangeEvent, e => e.promptType === PromptsType.prompt),
 				Event.filter(modelChangeEvent, e => e.promptType === PromptsType.skill),
 				Event.filter(onDidChangeExtensionPromptFiles, e => e.type === PromptsType.prompt || e.type === PromptsType.skill),
-				Event.filter(this._onDidPluginPromptFilesChange.event, t => t === PromptsType.prompt || t === PromptsType.skill)),
+				Event.filter(this._onDidPluginPromptFilesChange.event, t => t === PromptsType.prompt || t === PromptsType.skill),
+				onDidChangeCustomizationLockdown),
 		));
 
 		this.cachedSkills = this._register(new CachedPromise(
@@ -196,7 +221,8 @@ export class PromptsService extends Disposable implements IPromptsService {
 				this.getFileLocatorEvent(PromptsType.skill),
 				Event.filter(modelChangeEvent, e => e.promptType === PromptsType.skill),
 				Event.filter(onDidChangeExtensionPromptFiles, e => e.type === PromptsType.skill),
-				Event.filter(this._onDidPluginPromptFilesChange.event, t => t === PromptsType.skill))
+				Event.filter(this._onDidPluginPromptFilesChange.event, t => t === PromptsType.skill),
+				onDidChangeCustomizationLockdown)
 		));
 
 		this.cachedHooks = this._register(new CachedPromise(
@@ -204,6 +230,7 @@ export class PromptsService extends Disposable implements IPromptsService {
 			() => Event.any(
 				this.getFileLocatorEvent(PromptsType.hook),
 				Event.filter(this.configurationService.onDidChangeConfiguration, e => e.affectsConfiguration(PromptsConfig.USE_CHAT_HOOKS) || e.affectsConfiguration(PromptsConfig.USE_CLAUDE_HOOKS)),
+				onDidChangeCustomizationLockdown,
 				this._onDidPluginHooksChange.event,
 				this.workspaceTrustService.onDidChangeTrust,
 			)
@@ -215,6 +242,7 @@ export class PromptsService extends Disposable implements IPromptsService {
 				this.getFileLocatorEvent(PromptsType.instructions),
 				Event.filter(onDidChangeExtensionPromptFiles, e => e.type === PromptsType.instructions),
 				Event.filter(this._onDidPluginPromptFilesChange.event, t => t === PromptsType.instructions),
+				onDidChangeCustomizationLockdown,
 			)
 		));
 
@@ -235,11 +263,20 @@ export class PromptsService extends Disposable implements IPromptsService {
 			(plugin, reader) => plugin.instructions.read(reader),
 		));
 
+		const managedHooksOnly = observableFromEvent(this, onDidChangeCustomizationLockdown,
+			() => this.configurationService.getValue<boolean>(COPILOT_ALLOW_MANAGED_HOOKS_ONLY_CONFIG) === true);
+		const enabledPluginsPolicy = observableFromEvent(this,
+			Event.filter(this.configurationService.onDidChangeConfiguration, e => e.affectsConfiguration(ChatConfiguration.EnabledPlugins)),
+			() => this.configurationService.inspect<Record<string, boolean>>(ChatConfiguration.EnabledPlugins).policyValue);
+
 		this._register(autorun(reader => {
 			const plugins = this.agentPluginService.plugins.read(reader);
+			const managedHooksOnlyValue = managedHooksOnly.read(reader);
+			const enabledPluginsPolicyValue = enabledPluginsPolicy.read(reader);
 			const hookFiles: IPluginPromptPath[] = [];
 			for (const plugin of plugins) {
-				if (isContributionEnabled(plugin.enablement.read(reader))) {
+				if (isContributionEnabled(plugin.enablement.read(reader))
+					&& (!managedHooksOnlyValue || isAgentPluginForceEnabledByPolicy(plugin, enabledPluginsPolicyValue))) {
 					for (const hook of plugin.hooks.read(reader)) {
 						hookFiles.push({
 							uri: hook.uri,
@@ -332,9 +369,10 @@ export class PromptsService extends Disposable implements IPromptsService {
 	}
 
 	private async computeListPromptFiles(type: PromptsType, token: CancellationToken): Promise<readonly IPromptPath[]> {
+		const allowStandalone = !this.areStandalonePromptFilesBlocked(type);
 		const prompts = await Promise.all([
-			this.fileLocator.listFiles(type, PromptsStorage.user, token).then(uris => uris.map(uri => ({ uri, storage: PromptsStorage.user, type } satisfies IUserPromptPath))),
-			this.fileLocator.listFiles(type, PromptsStorage.local, token).then(uris => uris.map(uri => ({ uri, storage: PromptsStorage.local, type } satisfies ILocalPromptPath))),
+			allowStandalone ? this.fileLocator.listFiles(type, PromptsStorage.user, token).then(uris => uris.map(uri => ({ uri, storage: PromptsStorage.user, type } satisfies IUserPromptPath))) : [],
+			allowStandalone ? this.fileLocator.listFiles(type, PromptsStorage.local, token).then(uris => uris.map(uri => ({ uri, storage: PromptsStorage.local, type } satisfies ILocalPromptPath))) : [],
 			this.getExtensionPromptFiles(type, token),
 			this._pluginPromptFilesByType.get(type) ?? [],
 			this.getBuiltinPromptFiles(type, token),
@@ -347,6 +385,9 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * Collects diagnostic information about which source folders were searched for display in the debug panel.
 	 */
 	private async _collectSourceFolderDiagnostics(type: PromptsType): Promise<IPromptSourceFolderResult[]> {
+		if (this.areStandalonePromptFilesBlocked(type)) {
+			return [];
+		}
 		const resolvedFolders = await this.fileLocator.getSourceFoldersInDiscoveryOrder(type);
 		return resolvedFolders.map(folder => ({
 			uri: folder.uri,
@@ -375,10 +416,10 @@ export class PromptsService extends Disposable implements IPromptsService {
 				promptPaths = await this.getExtensionPromptFiles(type, token);
 				break;
 			case PromptsStorage.local:
-				promptPaths = await this.fileLocator.listFiles(type, PromptsStorage.local, token).then(uris => uris.map(uri => ({ uri, storage: PromptsStorage.local, type } satisfies ILocalPromptPath)));
+				promptPaths = this.areStandalonePromptFilesBlocked(type) ? [] : await this.fileLocator.listFiles(type, PromptsStorage.local, token).then(uris => uris.map(uri => ({ uri, storage: PromptsStorage.local, type } satisfies ILocalPromptPath)));
 				break;
 			case PromptsStorage.user:
-				promptPaths = await this.fileLocator.listFiles(type, PromptsStorage.user, token).then(uris => uris.map(uri => ({ uri, storage: PromptsStorage.user, type } satisfies IUserPromptPath)));
+				promptPaths = this.areStandalonePromptFilesBlocked(type) ? [] : await this.fileLocator.listFiles(type, PromptsStorage.user, token).then(uris => uris.map(uri => ({ uri, storage: PromptsStorage.user, type } satisfies IUserPromptPath)));
 				break;
 			case PromptsStorage.plugin:
 				promptPaths = this._pluginPromptFilesByType.get(type) ?? [];
@@ -407,6 +448,9 @@ export class PromptsService extends Disposable implements IPromptsService {
 	}
 
 	public async getSourceFolders(type: PromptsType): Promise<readonly IPromptPath[]> {
+		if (this.areStandalonePromptFilesBlocked(type)) {
+			return [];
+		}
 		const result: IPromptPath[] = [];
 
 		if (type === PromptsType.hook) {
@@ -416,23 +460,57 @@ export class PromptsService extends Disposable implements IPromptsService {
 			for (const folder of hooksFolders) {
 				result.push({ uri: folder.uri, storage: folder.storage, type, source: folder.source });
 			}
-		} else {
-			for (const uri of await this.fileLocator.getConfigBasedSourceFolders(type)) {
-				result.push({ uri, storage: PromptsStorage.local, type });
-			}
+			return result;
 		}
 
-		if (type !== PromptsType.skill && type !== PromptsType.hook) {
-			// no user source folders for skills and hooks
-			const userHome = this.userDataService.currentProfile.promptsHome;
-			result.push({ uri: userHome, storage: PromptsStorage.user, type });
+		if (type === PromptsType.skill) {
+			// Skills have both workspace and user-level source folders (e.g.
+			// ~/.copilot/skills). Use the resolved source folders so each
+			// location reports its actual storage (local vs user), otherwise
+			// creating a user-level skill fails with "No skill source folders found".
+			const resolvedFolders = await this.fileLocator.getResolvedSourceFolders(type);
+			for (const folder of resolvedFolders) {
+				result.push({ uri: folder.searchRoot, storage: folder.storage, type, source: folder.source });
+			}
+			return result;
 		}
+
+		for (const uri of await this.fileLocator.getConfigBasedSourceFolders(type)) {
+			result.push({ uri, storage: PromptsStorage.local, type });
+		}
+
+		const userHome = this.userDataService.currentProfile.promptsHome;
+		result.push({ uri: userHome, storage: PromptsStorage.user, type });
 
 		return result;
 	}
 
 	public async getResolvedSourceFolders(type: PromptsType): Promise<readonly IResolvedPromptSourceFolder[]> {
+		if (this.areStandalonePromptFilesBlocked(type)) {
+			return [];
+		}
 		return this.fileLocator.getResolvedSourceFolders(type);
+	}
+
+	private areStandalonePromptFilesBlocked(type: PromptsType): boolean {
+		const strictPluginOnly = this.configurationService.getValue<StrictPluginOnlyCustomization>(COPILOT_STRICT_PLUGIN_ONLY_CUSTOMIZATION_CONFIG);
+		return isPromptTypeBlocked(strictPluginOnly, type)
+			|| (type === PromptsType.hook && this.configurationService.getValue<boolean>(COPILOT_ALLOW_MANAGED_HOOKS_ONLY_CONFIG) === true);
+	}
+
+	private areAgentHooksAllowed(promptPath: IPromptPath): boolean {
+		if (this.configurationService.getValue<boolean>(COPILOT_ALLOW_MANAGED_HOOKS_ONLY_CONFIG) === true) {
+			if (promptPath.storage !== PromptsStorage.plugin || !promptPath.pluginUri) {
+				return false;
+			}
+			const plugin = this.agentPluginService.plugins.get().find(candidate => isEqual(candidate.uri, promptPath.pluginUri));
+			const enabledPluginsPolicy = this.configurationService.inspect<Record<string, boolean>>(ChatConfiguration.EnabledPlugins).policyValue;
+			return plugin !== undefined && isAgentPluginForceEnabledByPolicy(plugin, enabledPluginsPolicy);
+		}
+
+		const strictPluginOnly = this.configurationService.getValue<StrictPluginOnlyCustomization>(COPILOT_STRICT_PLUGIN_ONLY_CUSTOMIZATION_CONFIG);
+		return !isPromptTypeBlocked(strictPluginOnly, PromptsType.hook)
+			|| (promptPath.storage !== PromptsStorage.local && promptPath.storage !== PromptsStorage.user);
 	}
 
 	// slash prompt commands
@@ -676,7 +754,7 @@ export class PromptsService extends Disposable implements IPromptsService {
 				// Parse hooks from the frontmatter if present
 				let hooks: ChatRequestHooks | undefined;
 				const hooksRaw = ast.header?.hooksRaw;
-				if (useChatHooks && isWorkspaceTrusted && hooksRaw) {
+				if (useChatHooks && isWorkspaceTrusted && hooksRaw && this.areAgentHooksAllowed(promptPath)) {
 					const hookWorkspaceFolder = this.workspaceService.getWorkspaceFolder(uri) ?? defaultFolder;
 					const workspaceRootUri = hookWorkspaceFolder?.uri;
 					const target = getTarget(PromptsType.agent, ast.header ?? promptPath.uri);
@@ -746,6 +824,9 @@ export class PromptsService extends Disposable implements IPromptsService {
 	}
 
 	public async listNestedAgentMDs(token: CancellationToken): Promise<IAgentInstructionFile[]> {
+		if (this.areStandalonePromptFilesBlocked(PromptsType.instructions)) {
+			return [];
+		}
 		const useAgentMD = this.configurationService.getValue(PromptsConfig.USE_AGENT_MD);
 		if (!useAgentMD) {
 			return [];
@@ -758,6 +839,9 @@ export class PromptsService extends Disposable implements IPromptsService {
 	}
 
 	public async listAgentInstructions(token: CancellationToken, logger: Logger | undefined): Promise<IAgentInstructionFile[]> {
+		if (this.areStandalonePromptFilesBlocked(PromptsType.instructions)) {
+			return [];
+		}
 		const resolvedAgentFiles: IAgentInstructionFile[] = [];
 		const promises: Promise<IAgentInstructionFile[]>[] = [];
 
@@ -820,6 +904,53 @@ export class PromptsService extends Disposable implements IPromptsService {
 			}
 		}
 		return result.sort((a, b) => a.uri.toString().localeCompare(b.uri.toString()));
+	}
+
+	public async getVoiceInstructions(token: CancellationToken): Promise<string | undefined> {
+		return this.getSpeechInstructions(VOICE_INSTRUCTIONS_FILENAME, 'voice', token);
+	}
+
+	public async getDictationInstructions(token: CancellationToken): Promise<string | undefined> {
+		return this.getSpeechInstructions(DICTATION_INSTRUCTIONS_FILENAME, 'dictation', token);
+	}
+
+	private async getSpeechInstructions(fileName: string, kind: 'voice' | 'dictation', token: CancellationToken): Promise<string | undefined> {
+		const userHome = await this.pathService.userHome();
+		if (token.isCancellationRequested) {
+			return undefined;
+		}
+		const candidates = [joinPath(userHome, COPILOT_CONFIG_FOLDER, fileName)];
+		if (this.workspaceTrustService.isWorkspaceTrusted()) {
+			const workspaceRoots = await this.fileLocator.getWorkspaceFolderRoots(false);
+			if (token.isCancellationRequested) {
+				return undefined;
+			}
+			candidates.push(...workspaceRoots.map(root => joinPath(root, GITHUB_CONFIG_FOLDER, fileName)));
+		}
+
+		const contents: string[] = [];
+		for (const candidate of candidates) {
+			if (token.isCancellationRequested) {
+				return undefined;
+			}
+			try {
+				const content = (await this.fileService.readFile(candidate, undefined, token)).value.toString().trim();
+				if (token.isCancellationRequested) {
+					return undefined;
+				}
+				if (content) {
+					contents.push(content);
+				}
+			} catch (error) {
+				if (token.isCancellationRequested || isCancellationError(error)) {
+					return undefined;
+				}
+				if (!(error instanceof FileOperationError && error.fileOperationResult === FileOperationResult.FILE_NOT_FOUND)) {
+					this.logger.warn(`[PromptsService] Failed to read ${kind} instructions from ${candidate.toString()}: ${error}`);
+				}
+			}
+		}
+		return contents.length > 0 ? contents.join('\n\n') : undefined;
 	}
 
 	public getAgentFileURIFromModeFile(oldURI: URI): URI | undefined {
@@ -915,6 +1046,155 @@ export class PromptsService extends Disposable implements IPromptsService {
 
 		const discoveryInfo = await this.cachedSkills.get(token);
 		const result = this.skillsFromDiscoveryInfo(discoveryInfo);
+		// Same gate the filesystem skills pass through in
+		// `computeSkillDiscoveryInfo`. Managed customization lockdown means
+		// plugin-supplied customizations only, and a skill served by an MCP
+		// server is no more plugin-supplied than one on disk.
+		if (!this.areStandalonePromptFilesBlocked(PromptsType.skill)) {
+			result.push(...await this.findMcpAgentSkills(result, token));
+		}
+		return result;
+	}
+
+	/**
+	 * Discovers skills across all connected MCP servers, reusing the in-flight
+	 * or last-completed lookup while the connected set is unchanged.
+	 *
+	 * `findAgentSkills()` runs every time the model's context is recomputed,
+	 * and discovery costs two network round trips per server. Without this the
+	 * server sees a burst of duplicate `skill://index.json` and
+	 * `resources/list` calls for a single chat turn — the failure mode that
+	 * has already caused at least one MCP server operator to block a client.
+	 * The promise (not just its result) is cached so concurrent callers share
+	 * one lookup rather than each starting their own.
+	 *
+	 * No cancellation token is passed to the shared lookup: it is reused
+	 * across callers, so one caller cancelling must not poison it for others.
+	 */
+	private discoverMcpSkillsCached(): Promise<readonly IMcpDiscoveredSkill[]> {
+		// The MCP service is not registered in every context this service is
+		// constructed in (several tests instantiate it with a minimal service
+		// collection). Skills served over MCP are an additive source, so their
+		// absence degrades to "no MCP skills" rather than failing the whole
+		// `findAgentSkills()` call.
+		//
+		// `IMcpService.servers` is then every *configured* server, not the
+		// running ones, and `McpServer.callOn` starts a server as a side
+		// effect. Filtering on connection state is what keeps recomputing the
+		// model's context from launching every MCP server the user has
+		// configured.
+		const servers = (this.mcpService?.servers.get() ?? []).filter(isServerRunning);
+		if (!servers.length) {
+			return Promise.resolve([]);
+		}
+
+		// The key includes each server's connection state, not just its id:
+		// a server that was not yet running when discovery first ran has no
+		// skills to report, and keying on the id alone would pin that empty
+		// result in place even after the user starts it.
+		const key = servers
+			.map(server => `${server.definition.id} ${server.connectionState.get().state}`)
+			.sort()
+			.join('\n');
+		const cached = this._mcpSkillsCache;
+		if (cached?.key === key) {
+			return cached.promise;
+		}
+
+		const promise = Promise.all(
+			servers.map(server => discoverSkillsFromServer(server, this.logger, CancellationToken.None)),
+		).then(
+			results => results.flat(),
+			err => {
+				// Do not cache a failure, so the next call retries.
+				if (this._mcpSkillsCache?.key === key) {
+					this._mcpSkillsCache = undefined;
+				}
+				this.logger.trace(`[findAgentSkills] MCP skill discovery failed: ${err}`);
+				return [];
+			},
+		);
+
+		this._mcpSkillsCache = { key, promise };
+		return promise;
+	}
+
+	/**
+	 * Skills served by connected MCP servers as `skill://` resources (the
+	 * Skills Extension convention), projected onto {@link IAgentSkill}.
+	 *
+	 * These join the filesystem-sourced skills on the same footing, which is
+	 * what the convention asks of hosts: same discovery surface, same loading
+	 * tool, same relative-path resolution. Loading needs no special casing —
+	 * each skill's `uri` is an `mcp-resource://` URI, so the existing skill
+	 * tool reads it through `IFileService` and the read becomes an MCP
+	 * `resources/read` call.
+	 *
+	 * Skills whose name collides with an already-discovered local skill are
+	 * dropped: local content is the more trusted of the two, and a server
+	 * must not be able to shadow a skill the user has on disk.
+	 */
+	private async findMcpAgentSkills(existing: readonly IAgentSkill[], token: CancellationToken): Promise<IAgentSkill[]> {
+		const discovered = await this.discoverMcpSkillsCached();
+		if (token.isCancellationRequested) {
+			return [];
+		}
+		if (!discovered.length) {
+			this.logger.info('[mcp-skills] no skills discovered from connected MCP servers');
+			return [];
+		}
+		// Grouped by server so provenance is legible when several are connected.
+		const byServer = new Map<string, string[]>();
+		for (const skill of discovered) {
+			const label = skill.server.definition.label;
+			const names = byServer.get(label);
+			if (names) {
+				names.push(skill.name);
+			} else {
+				byServer.set(label, [skill.name]);
+			}
+		}
+		for (const [label, names] of byServer) {
+			this.logger.info(`[mcp-skills] "${label}" served ${names.length} skill(s): ${names.join(', ')}`);
+		}
+
+		const taken = new Map(existing.map(skill => [skill.name, skill.pluginLabel]));
+		const result: IAgentSkill[] = [];
+		for (const skill of discovered.flat()) {
+			const serverLabel = skill.server.definition.label;
+			const claimedBy = taken.get(skill.name);
+			if (taken.has(skill.name)) {
+				// Names are a flat namespace across every source, so two
+				// servers can both offer e.g. `deploy`. Log at info: the
+				// dropped skill is invisible to the user otherwise, and the
+				// collision is something they may need to resolve.
+				this.logger.info(`[mcp-skills] skill "${skill.name}" from "${serverLabel}" is shadowed by an existing skill${claimedBy ? ` from "${claimedBy}"` : ''} and will not be offered`);
+				continue;
+			}
+			taken.set(skill.name, serverLabel);
+			result.push({
+				uri: skill.uri,
+				storage: PromptsStorage.mcp,
+				name: this.sanitizeAgentSkillText(skill.name),
+				description: this.truncateAgentSkillDescription(skill.description, skill.uri),
+				// Provenance: which server served this skill. The convention
+				// asks hosts to show the originating server when presenting a
+				// skill, and the `mcp-resource://` URI encodes only an opaque
+				// definition id.
+				pluginLabel: serverLabel,
+				// A server cannot opt its skills out of model invocation, and
+				// they are not addressable as `/name` slash commands.
+				disableModelInvocation: false,
+				userInvocable: false,
+			});
+		}
+		const withoutDescription = result.filter(skill => !skill.description).map(skill => skill.name);
+		if (withoutDescription.length) {
+			// A skill with no description is dropped later by the context
+			// computer, so surface it here rather than letting it vanish.
+			this.logger.info(`[mcp-skills] ${withoutDescription.length} skill(s) have no description and will not be offered: ${withoutDescription.join(', ')}`);
+		}
+		this.logger.info(`[mcp-skills] contributing ${result.length} skill(s) to agent skills`);
 		return result;
 	}
 
@@ -1272,8 +1552,11 @@ export class PromptsService extends Disposable implements IPromptsService {
 
 		// Collect hooks from agent plugins
 		const plugins = this.agentPluginService.plugins.get();
+		const managedHooksOnlyValue = this.configurationService.getValue<boolean>(COPILOT_ALLOW_MANAGED_HOOKS_ONLY_CONFIG) === true;
+		const enabledPluginsPolicyValue = this.configurationService.inspect<Record<string, boolean>>(ChatConfiguration.EnabledPlugins).policyValue;
 		for (const plugin of plugins) {
-			if (!isContributionEnabled(plugin.enablement.get())) {
+			if (!isContributionEnabled(plugin.enablement.get())
+				|| (managedHooksOnlyValue && !isAgentPluginForceEnabledByPolicy(plugin, enabledPluginsPolicyValue))) {
 				continue;
 			}
 			for (const hook of plugin.hooks.get()) {
@@ -1337,8 +1620,11 @@ export class PromptsService extends Disposable implements IPromptsService {
 
 		// Collect all skills with their metadata for sorting
 		const allSkills: Array<IPromptPath> = [];
+		const standaloneSkills = this.areStandalonePromptFilesBlocked(PromptsType.skill)
+			? []
+			: await this.fileLocator.findAgentSkills(token);
 		const skills = await Promise.all([
-			this.fileLocator.findAgentSkills(token),
+			Promise.resolve(standaloneSkills),
 			this.getExtensionPromptFiles(PromptsType.skill, token),
 			Promise.resolve(this._pluginPromptFilesByType.get(PromptsType.skill) ?? []),
 			this.getBuiltinPromptFiles(PromptsType.skill, token)
