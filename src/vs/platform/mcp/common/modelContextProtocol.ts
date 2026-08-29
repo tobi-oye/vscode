@@ -29,12 +29,38 @@ export namespace MCP {
 		directoryRead?: boolean;
 	}
 
-	/** One file of a skill, with the digest a host verifies its content against. */
+	/**
+	 * One file of a skill, with the digest and size a host verifies its
+	 * content against.
+	 */
 	export interface SkillResourceRef {
 		uri: string;
 		/** `sha256:{64 lowercase hex}`. */
 		digest: string;
+		/**
+		 * Length in bytes of the file's raw content — the same bytes the
+		 * digest covers. Lets a host budget a skill from the entry alone,
+		 * before retrieving anything; a read whose length differs is a
+		 * verification failure equivalent to a digest mismatch.
+		 */
+		size: number;
 	}
+
+	/**
+	 * The marker a server sets in place of a manifest when a skill's content
+	 * is generated at read time, so that stable digests cannot be published.
+	 * Such a skill offers no content integrity and cannot be content-bound.
+	 */
+	export const DYNAMIC_SKILL_RESOURCES = 'dynamic';
+
+	/**
+	 * Per-skill limits. Hosts MUST support skills up to these and MAY support
+	 * larger ones; both are checkable from an entry before any file is
+	 * retrieved. They bound exposure to one skill and say nothing about how
+	 * large a server's catalog may be.
+	 */
+	export const SKILL_MAX_RESOURCES = 512;
+	export const SKILL_MAX_TOTAL_SIZE = 16 * 1024 * 1024;
 
 	/**
 	 * A skill entry, as returned by both `skills/list` and `skills/get`.
@@ -43,14 +69,16 @@ export namespace MCP {
 	 * so `name` and `description` are always present but other author-supplied
 	 * fields pass through untouched.
 	 *
-	 * `resources` is a complete enumeration of the skill's files. It is omitted
-	 * only for dynamically generated skills, which cannot publish stable
-	 * digests and therefore cannot be content-bound.
+	 * `resources` is required and takes one of two forms: a complete
+	 * enumeration of the skill's files, or {@link DYNAMIC_SKILL_RESOURCES} for
+	 * a generated skill. The marker is explicit so a host can tell a
+	 * deliberately unverifiable skill from a malformed entry — an entry with
+	 * no `resources`, or any other value, is invalid and must not be loaded.
 	 */
 	export interface SkillEntry {
 		uri: string;
 		frontmatter: { name: string; description: string;[key: string]: unknown };
-		resources?: SkillResourceRef[];
+		resources: SkillResourceRef[] | typeof DYNAMIC_SKILL_RESOURCES;
 	}
 
 	export interface ListSkillsRequest extends PaginatedRequest {

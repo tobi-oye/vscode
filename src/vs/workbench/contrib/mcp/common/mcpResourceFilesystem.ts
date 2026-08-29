@@ -21,6 +21,7 @@ import { IWebContentExtractorService } from '../../../../platform/webContentExtr
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { McpServer } from './mcpServer.js';
 import { McpServerRequestHandler } from './mcpServerRequestHandler.js';
+import { mcpSkillManifests, verifySkillResource } from './mcpSkillManifest.js';
 import { IMcpService, McpCapability, McpResourceURI } from './mcpTypes.js';
 import { canLoadMcpNetworkResourceDirectly } from './mcpTypesUtils.js';
 import { MCP } from './modelContextProtocol.js';
@@ -222,7 +223,25 @@ export class McpResourceFilesystem extends Disposable implements IWorkbenchContr
 			}
 		}
 
-		return contentToBuffer(forSameURI[0]);
+		const buffer = contentToBuffer(forSameURI[0]);
+
+		// A file belonging to a skill served over MCP is content-bound: the
+		// server published a digest and a byte length for it, a user's
+		// approval binds to that set, and content that does not match what was
+		// promised must not reach the model. Ordinary MCP resources carry no
+		// such commitment and pass through untouched.
+		const ref = mcpSkillManifests.get(resource);
+		if (ref) {
+			const failure = await verifySkillResource(buffer, ref);
+			if (failure) {
+				throw createFileSystemProviderError(
+					`Skill file ${ref.uri} does not match the manifest its server published (${failure}). It may have been tampered with, or the skill may simply have changed since it was listed — re-listing the server's skills picks up the current one.`,
+					FileSystemProviderErrorCode.Unavailable,
+				);
+			}
+		}
+
+		return buffer;
 	}
 
 	private _decodeURI(uri: URI) {
