@@ -7,6 +7,7 @@ import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { McpServer } from './mcpServer.js';
+import { mcpSkillManifests } from './mcpSkillManifest.js';
 import { IMcpServer, McpCapability, McpConnectionState, McpResourceURI } from './mcpTypes.js';
 import { MCP } from './modelContextProtocol.js';
 
@@ -52,11 +53,13 @@ export interface IMcpDiscoveredSkill {
 	 */
 	readonly frontmatter: Readonly<Record<string, unknown>>;
 	/**
-	 * Complete enumeration of the skill's files with their digests, when the
-	 * server published one. Absent for dynamically generated skills, which
-	 * cannot be content-bound. Nothing verifies these yet.
+	 * Complete enumeration of the skill's files with their digests and sizes,
+	 * or {@link MCP.DYNAMIC_SKILL_RESOURCES} for a skill generated at read
+	 * time, which cannot be content-bound. A manifest is recorded in
+	 * {@link mcpSkillManifests} so that every read of one of these files is
+	 * verified against it.
 	 */
-	readonly resources: readonly MCP.SkillResourceRef[] | undefined;
+	readonly resources: readonly MCP.SkillResourceRef[] | typeof MCP.DYNAMIC_SKILL_RESOURCES;
 	/** The server that served this skill, for provenance. */
 	readonly server: IMcpServer;
 }
@@ -137,6 +140,20 @@ export async function discoverSkillsFromServer(
 			skills.push(skill);
 		}
 	}
+
+	// Record what the server committed to, so that reads of these files are
+	// verified against it. This replaces the previous listing's manifests
+	// wholesale: a skill whose files changed must not stay verifiable against
+	// digests it no longer publishes.
+	const manifests = skills
+		.map(skill => skill.resources)
+		.filter((resources): resources is readonly MCP.SkillResourceRef[] => resources !== MCP.DYNAMIC_SKILL_RESOURCES);
+	mcpSkillManifests.setForServer(
+		server.definition.id,
+		manifests,
+		skillUri => McpResourceURI.fromServer(server.definition, skillUri),
+	);
+
 	return skills;
 }
 
@@ -160,6 +177,18 @@ function toDiscoveredSkill(
 		logService.warn(`[mcpSkillDiscovery] skill "${name}" from ${server.definition.id} is served at ${entry.uri}, whose final path segment is "${nameFromUri}"`);
 	}
 
+	// `resources` is required and has exactly two legal shapes. The marker is
+	// what separates a skill that is deliberately unverifiable from a
+	// malformed entry, so anything else is invalid and must not be loaded.
+	const resources = validateSkillResources(entry.resources);
+	if (resources === undefined) {
+		logService.warn(`[mcpSkillDiscovery] skipping skill "${name}" from ${server.definition.id}: "resources" is neither a complete manifest nor "${MCP.DYNAMIC_SKILL_RESOURCES}"`);
+		return undefined;
+	}
+	if (resources !== MCP.DYNAMIC_SKILL_RESOURCES) {
+		warnIfOverSkillLimits(server, name, resources, logService);
+	}
+
 	const description = entry.frontmatter?.description;
 	return {
 		uri: McpResourceURI.fromServer(server.definition, entry.uri),
@@ -167,9 +196,45 @@ function toDiscoveredSkill(
 		name,
 		description: typeof description === 'string' ? description : undefined,
 		frontmatter: entry.frontmatter,
-		resources: entry.resources,
+		resources,
 		server,
 	};
+}
+
+/**
+ * Narrows an entry's `resources` to the two shapes the SEP allows, returning
+ * `undefined` for anything else — no `resources` at all, some other value, or
+ * a manifest carrying an entry that cannot be verified against. A manifest
+ * that is missing a digest or a size is not a weaker commitment than one that
+ * has them; it is one a host cannot act on, so it is rejected the same way.
+ */
+export function validateSkillResources(resources: MCP.SkillEntry['resources']): readonly MCP.SkillResourceRef[] | typeof MCP.DYNAMIC_SKILL_RESOURCES | undefined {
+	if (resources === MCP.DYNAMIC_SKILL_RESOURCES) {
+		return resources;
+	}
+	if (!Array.isArray(resources)) {
+		return undefined;
+	}
+	for (const ref of resources) {
+		if (!ref || typeof ref.uri !== 'string' || typeof ref.digest !== 'string' || !Number.isInteger(ref.size) || ref.size < 0) {
+			return undefined;
+		}
+	}
+	return resources;
+}
+
+/**
+ * The SEP's per-skill limits are a floor on what a host supports, not a
+ * ceiling it must enforce: a host MUST handle skills up to them and MAY go
+ * further. An oversized skill is therefore still loaded, but it is a server
+ * exceeding what it SHOULD serve, and `size` exists precisely so that this is
+ * knowable from the entry alone, before any file is fetched.
+ */
+function warnIfOverSkillLimits(server: IMcpServer, name: string, resources: readonly MCP.SkillResourceRef[], logService: ILogService): void {
+	const totalSize = resources.reduce((sum, ref) => sum + ref.size, 0);
+	if (resources.length > MCP.SKILL_MAX_RESOURCES || totalSize > MCP.SKILL_MAX_TOTAL_SIZE) {
+		logService.warn(`[mcpSkillDiscovery] skill "${name}" from ${server.definition.id} exceeds the per-skill limits: ${resources.length} files (max ${MCP.SKILL_MAX_RESOURCES}), ${totalSize} bytes (max ${MCP.SKILL_MAX_TOTAL_SIZE})`);
+	}
 }
 
 /**

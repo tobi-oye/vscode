@@ -200,8 +200,8 @@ suite('Workbench - MCP - ServerRequestHandler', () => {
 						metadata: { author: 'skills-over-mcp-ig', version: '0.1' },
 					},
 					resources: [
-						{ uri: 'skill://dice-roller/tabletop-dice/SKILL.md', digest: 'sha256:8f36e5f9' },
-						{ uri: 'skill://dice-roller/tabletop-dice/references/dice-notation.md', digest: 'sha256:f564684c' },
+						{ uri: 'skill://dice-roller/tabletop-dice/SKILL.md', digest: 'sha256:8f36e5f9', size: 1488 },
+						{ uri: 'skill://dice-roller/tabletop-dice/references/dice-notation.md', digest: 'sha256:f564684c', size: 1365 },
 					],
 				}],
 			}
@@ -213,7 +213,11 @@ suite('Workbench - MCP - ServerRequestHandler', () => {
 		assert.strictEqual(skills[0].frontmatter.name, 'tabletop-dice');
 		// Frontmatter is copied verbatim, so fields beyond name/description survive.
 		assert.deepStrictEqual(skills[0].frontmatter.metadata, { author: 'skills-over-mcp-ig', version: '0.1' });
-		assert.strictEqual(skills[0].resources?.length, 2);
+		assert.ok(Array.isArray(skills[0].resources));
+		assert.strictEqual(skills[0].resources.length, 2);
+		// `size` rides alongside the digest, so a host can budget a skill and
+		// catch a truncated read without hashing it.
+		assert.strictEqual(skills[0].resources[0].size, 1488);
 	});
 
 	test('should paginate skills/list', async () => {
@@ -265,14 +269,15 @@ suite('Workbench - MCP - ServerRequestHandler', () => {
 				skill: {
 					uri,
 					frontmatter: { name: 'secret-menu', description: 'Recommend an off-menu coffee order.' },
-					resources: [{ uri, digest: 'sha256:9c6d3162' }],
+					resources: [{ uri, digest: 'sha256:9c6d3162', size: 1189 }],
 				}
 			}
 		});
 
 		const result = await requestPromise;
 		assert.strictEqual(result.skill.frontmatter.name, 'secret-menu');
-		assert.strictEqual(result.skill.resources?.[0].digest, 'sha256:9c6d3162');
+		assert.ok(Array.isArray(result.skill.resources));
+		assert.strictEqual(result.skill.resources[0].digest, 'sha256:9c6d3162');
 	});
 
 	test('should surface -32602 for a uri the server does not serve as a skill', async () => {

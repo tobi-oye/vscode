@@ -5,8 +5,10 @@
 
 import * as assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
-import { skillNameFromUri } from '../../common/mcpSkillDiscovery.js';
+import { skillNameFromUri, validateSkillResources } from '../../common/mcpSkillDiscovery.js';
+import { McpSkillManifestRegistry, verifySkillResource } from '../../common/mcpSkillManifest.js';
 import { McpResourceURI } from '../../common/mcpTypes.js';
+import { MCP } from '../../common/modelContextProtocol.js';
 
 suite('MCP Skill Discovery', () => {
 	ensureNoDisposablesAreLeakedInTestSuite();
@@ -65,8 +67,8 @@ suite('MCP Skill Discovery', () => {
 				metadata: { author: 'skills-over-mcp-ig', version: '0.1' },
 			},
 			resources: [
-				{ uri: 'skill://dice-roller/tabletop-dice/SKILL.md', digest: 'sha256:8f36e5f93fd8fcf5207b0cfbb6478a8fce1ac7637cfe2aa9eba0a464c8e05654' },
-				{ uri: 'skill://dice-roller/tabletop-dice/references/dice-notation.md', digest: 'sha256:f564684c27526e7d9e26536c6a65894e60891d00d133684975274f30c2127bc3' },
+				{ uri: 'skill://dice-roller/tabletop-dice/SKILL.md', digest: 'sha256:8f36e5f93fd8fcf5207b0cfbb6478a8fce1ac7637cfe2aa9eba0a464c8e05654', size: 1488 },
+				{ uri: 'skill://dice-roller/tabletop-dice/references/dice-notation.md', digest: 'sha256:f564684c27526e7d9e26536c6a65894e60891d00d133684975274f30c2127bc3', size: 1365 },
 			],
 		};
 
@@ -86,6 +88,106 @@ suite('MCP Skill Discovery', () => {
 			// The listing is a verbatim copy, so fields beyond name and
 			// description survive for hosts that understand them.
 			assert.strictEqual(listedEntry.frontmatter.metadata.version, '0.1');
+		});
+	});
+
+	suite('resources validation', () => {
+		// `resources` is required and has two legal shapes. The marker is what
+		// lets a host tell a deliberately unverifiable skill from a malformed
+		// entry, and an entry that is neither must not be loaded at all.
+		const manifest = [{ uri: 'skill://a/SKILL.md', digest: 'sha256:abc', size: 12 }];
+
+		test('accepts a complete manifest', () => {
+			assert.deepStrictEqual(validateSkillResources(manifest), manifest);
+		});
+
+		test('accepts the dynamic marker', () => {
+			assert.strictEqual(validateSkillResources('dynamic'), MCP.DYNAMIC_SKILL_RESOURCES);
+		});
+
+		test('rejects an entry with no resources at all', () => {
+			// Legal before v1, invalid now: a generated skill has to say so.
+			assert.strictEqual(validateSkillResources(undefined as unknown as MCP.SkillEntry['resources']), undefined);
+		});
+
+		test('rejects any other value', () => {
+			assert.strictEqual(validateSkillResources('none' as MCP.SkillEntry['resources']), undefined);
+		});
+
+		test('rejects a manifest entry that cannot be verified against', () => {
+			// A missing size or digest is not a weaker commitment, it is one a
+			// host cannot act on.
+			assert.strictEqual(validateSkillResources([{ uri: 'skill://a/SKILL.md', digest: 'sha256:abc' } as MCP.SkillResourceRef]), undefined);
+			assert.strictEqual(validateSkillResources([{ uri: 'skill://a/SKILL.md', size: 12 } as unknown as MCP.SkillResourceRef]), undefined);
+		});
+	});
+
+	suite('content binding', () => {
+		// `# Tabletop Dice\n` — content, digest and length that agree.
+		const content = new TextEncoder().encode('# Tabletop Dice\n');
+		const ref: MCP.SkillResourceRef = {
+			uri: 'skill://dice-roller/tabletop-dice/SKILL.md',
+			digest: 'sha256:3d5bc772e0e791400fa30541f647807a19e5342c2bdb1a64ba1ff9ad3ef8a322',
+			size: 16,
+		};
+
+		test('accepts content matching the manifest', async () => {
+			assert.strictEqual(await verifySkillResource(content, ref), undefined);
+		});
+
+		test('rejects a length that differs from the entry', async () => {
+			// A truncated or padded read fails on length alone, before hashing.
+			const truncated = content.slice(0, 10);
+			const failure = await verifySkillResource(truncated, ref);
+			assert.ok(failure?.includes('expected 16 bytes'), failure);
+		});
+
+		test('rejects content whose digest differs', async () => {
+			// Same length, different bytes: the case length alone cannot catch.
+			const swapped = new TextEncoder().encode('# Tabletop Dicf\n');
+			const failure = await verifySkillResource(swapped, ref);
+			assert.ok(failure?.startsWith('expected digest'), failure);
+		});
+
+		test('refuses to treat an unknown digest algorithm as verified', async () => {
+			const failure = await verifySkillResource(content, { ...ref, digest: 'md5:abc' });
+			assert.ok(failure?.includes('unsupported digest algorithm'), failure);
+		});
+	});
+
+	suite('manifest registry', () => {
+		const def = { label: 'Fixture', id: 'fixture-server' };
+		const resolve = (skillUri: string) => McpResourceURI.fromServer(def, skillUri);
+		const skillMd = 'skill://dice-roller/tabletop-dice/SKILL.md';
+		const reference = 'skill://dice-roller/tabletop-dice/references/dice-notation.md';
+
+		test('a recorded manifest is found by the mcp-resource URI a read arrives as', () => {
+			const registry = new McpSkillManifestRegistry();
+			registry.setForServer(def.id, [[
+				{ uri: skillMd, digest: 'sha256:8f36e5f9', size: 1488 },
+				{ uri: reference, digest: 'sha256:f564684c', size: 1365 },
+			]], resolve);
+
+			// Supporting files matter as much as SKILL.md: the model reaches
+			// them by relative path, so they arrive as ordinary file reads.
+			assert.strictEqual(registry.get(resolve(reference))?.size, 1365);
+			assert.strictEqual(registry.get(resolve(skillMd))?.digest, 'sha256:8f36e5f9');
+		});
+
+		test('an ordinary MCP resource carries no commitment', () => {
+			const registry = new McpSkillManifestRegistry();
+			registry.setForServer(def.id, [[{ uri: skillMd, digest: 'sha256:8f36e5f9', size: 1488 }]], resolve);
+			assert.strictEqual(registry.get(resolve('file:///not-a-skill.md')), undefined);
+		});
+
+		test('re-listing replaces what a server published before', () => {
+			// A skill whose files changed must not stay verifiable against
+			// digests the server no longer publishes.
+			const registry = new McpSkillManifestRegistry();
+			registry.setForServer(def.id, [[{ uri: skillMd, digest: 'sha256:old', size: 10 }]], resolve);
+			registry.setForServer(def.id, [[{ uri: skillMd, digest: 'sha256:new', size: 20 }]], resolve);
+
+			assert.strictEqual(registry.get(resolve(skillMd))?.digest, 'sha256:new');
 		});
 	});
 
