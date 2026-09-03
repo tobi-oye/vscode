@@ -264,6 +264,12 @@ export class McpServerRequestHandler extends Disposable {
 	 * @returns Promise with all items combined
 	 */
 	private async *sendRequestPaginated<T extends MCP.PaginatedRequest & (MCP.ClientRequest | MCP.ProposedClientRequest), R extends MCP.PaginatedResult, I>(method: T['method'], getItems: (result: R) => I[], initialParams?: Omit<T['params'], 'jsonrpc' | 'id'>, token: CancellationToken = CancellationToken.None): AsyncIterable<I[]> {
+		for await (const result of this.sendRequestPaginatedResults<T, R>(method, initialParams, token)) {
+			yield getItems(result);
+		}
+	}
+
+	private async *sendRequestPaginatedResults<T extends MCP.PaginatedRequest & (MCP.ClientRequest | MCP.ProposedClientRequest), R extends MCP.PaginatedResult>(method: T['method'], initialParams?: Omit<T['params'], 'jsonrpc' | 'id'>, token: CancellationToken = CancellationToken.None): AsyncIterable<R> {
 		let nextCursor: MCP.Cursor | undefined = undefined;
 
 		do {
@@ -273,7 +279,7 @@ export class McpServerRequestHandler extends Disposable {
 			};
 
 			const result: R = await this.sendRequest<T, R>({ method, params }, token);
-			yield getItems(result);
+			yield result;
 			nextCursor = result.nextCursor;
 		} while (nextCursor !== undefined && !token.isCancellationRequested);
 	}
@@ -478,6 +484,27 @@ export class McpServerRequestHandler extends Disposable {
 	 */
 	listSkills(params?: MCP.ListSkillsRequest['params'], token?: CancellationToken): Promise<MCP.SkillEntry[]> {
 		return Iterable.asyncToArrayFlat(this.listSkillsIterable(params, token));
+	}
+
+	/**
+	 * Lists skills together with the shortest TTL advertised by any page. A
+	 * missing or invalid TTL remains `undefined`, allowing the host to apply a
+	 * bounded compatibility fallback for servers predating list caching.
+	 */
+	async listSkillsWithCacheMetadata(params?: MCP.ListSkillsRequest['params'], token: CancellationToken = CancellationToken.None): Promise<{ skills: MCP.SkillEntry[]; ttlMs: number | undefined }> {
+		const skills: MCP.SkillEntry[] = [];
+		let ttlMs: number | undefined;
+		let hasUncacheablePage = false;
+		for await (const result of this.sendRequestPaginatedResults<MCP.ListSkillsRequest, MCP.ListSkillsResult>('skills/list', params, token)) {
+			skills.push(...result.skills);
+			const pageTtlMs = result.ttlMs;
+			if (!Number.isInteger(pageTtlMs) || pageTtlMs === undefined || pageTtlMs < 0) {
+				hasUncacheablePage = true;
+			} else {
+				ttlMs = ttlMs === undefined ? pageTtlMs : Math.min(ttlMs, pageTtlMs);
+			}
+		}
+		return { skills, ttlMs: hasUncacheablePage ? undefined : ttlMs };
 	}
 
 	/**

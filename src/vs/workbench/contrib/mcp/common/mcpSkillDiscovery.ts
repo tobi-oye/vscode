@@ -49,7 +49,7 @@ export interface IMcpDiscoveredSkill {
 	/**
 	 * The entry's verbatim `SKILL.md` frontmatter. Hosts must compare this
 	 * field-by-field against the frontmatter of the fetched `SKILL.md` before
-	 * loading it; nothing does so yet.
+	 * loading it; the filesystem provider performs that check at read time.
 	 */
 	readonly frontmatter: Readonly<Record<string, unknown>>;
 	/**
@@ -62,6 +62,11 @@ export interface IMcpDiscoveredSkill {
 	readonly resources: readonly MCP.SkillResourceRef[] | typeof MCP.DYNAMIC_SKILL_RESOURCES;
 	/** The server that served this skill, for provenance. */
 	readonly server: IMcpServer;
+}
+
+export interface IMcpSkillDiscoveryResult {
+	readonly skills: readonly IMcpDiscoveredSkill[];
+	readonly cacheTtlMs: number | undefined;
 }
 
 /**
@@ -112,25 +117,31 @@ export async function discoverSkillsFromServer(
 	server: IMcpServer,
 	logService: ILogService,
 	token: CancellationToken,
-): Promise<IMcpDiscoveredSkill[]> {
+): Promise<IMcpSkillDiscoveryResult> {
 	if (!declaresSkillsExtension(server)) {
-		return [];
+		mcpSkillManifests.deleteForServer(server.definition.id);
+		return { skills: [], cacheTtlMs: undefined };
 	}
 
 	const capabilities = server.capabilities.get();
 	if (capabilities !== undefined && !(capabilities & McpCapability.Resources)) {
-		return [];
+		mcpSkillManifests.deleteForServer(server.definition.id);
+		return { skills: [], cacheTtlMs: undefined };
 	}
 
 	let entries: readonly MCP.SkillEntry[];
+	let cacheTtlMs: number | undefined;
 	try {
-		entries = await McpServer.callOn(server, handler => handler.listSkills(undefined, token), token);
+		const result = await McpServer.callOn(server, handler => handler.listSkillsWithCacheMetadata(undefined, token), token);
+		entries = result.skills;
+		cacheTtlMs = result.ttlMs;
 	} catch (err) {
 		// A server that declared the extension is required to implement the
 		// method, so this is a fault worth seeing rather than an expected
 		// outcome.
 		logService.warn(`[mcpSkillDiscovery] skills/list failed for ${server.definition.id}: ${err}`);
-		return [];
+		mcpSkillManifests.deleteForServer(server.definition.id);
+		return { skills: [], cacheTtlMs: undefined };
 	}
 
 	const skills: IMcpDiscoveredSkill[] = [];
@@ -145,16 +156,17 @@ export async function discoverSkillsFromServer(
 	// verified against it. This replaces the previous listing's manifests
 	// wholesale: a skill whose files changed must not stay verifiable against
 	// digests it no longer publishes.
-	const manifests = skills
-		.map(skill => skill.resources)
-		.filter((resources): resources is readonly MCP.SkillResourceRef[] => resources !== MCP.DYNAMIC_SKILL_RESOURCES);
 	mcpSkillManifests.setForServer(
 		server.definition.id,
-		manifests,
+		skills.map(skill => ({ uri: skill.skillUri, frontmatter: skill.frontmatter, resources: skill.resources })),
 		skillUri => McpResourceURI.fromServer(server.definition, skillUri),
 	);
 
-	return skills;
+	return { skills, cacheTtlMs };
+}
+
+export function retainSkillManifestsForServers(servers: readonly IMcpServer[]): void {
+	mcpSkillManifests.retainServers(new Set(servers.map(server => server.definition.id)));
 }
 
 function toDiscoveredSkill(

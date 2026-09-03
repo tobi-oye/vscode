@@ -87,6 +87,14 @@ export namespace MCP {
 
 	export interface ListSkillsResult extends PaginatedResult {
 		skills: SkillEntry[];
+		/**
+		 * How long, in milliseconds, this page may be considered fresh. Older
+		 * servers may omit the cache attributes, so hosts must retain a safe
+		 * fallback policy.
+		 */
+		ttlMs?: number;
+		/** The audience with which this page may be shared while cached. */
+		cacheScope?: 'public' | 'private';
 	}
 
 	export interface GetSkillRequest extends Request {

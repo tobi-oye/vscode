@@ -5,7 +5,19 @@
 
 import { ResourceMap } from '../../../../base/common/map.js';
 import { URI } from '../../../../base/common/uri.js';
+import { parseFrontMatter, YamlNode, YamlParseError } from '../../../../base/common/yaml.js';
 import { MCP } from './modelContextProtocol.js';
+
+export interface IMcpSkillResourceCommitment {
+	readonly resource?: MCP.SkillResourceRef;
+	readonly frontmatter?: Readonly<Record<string, unknown>>;
+}
+
+export interface IMcpSkillCommitment {
+	readonly uri: string;
+	readonly frontmatter: Readonly<Record<string, unknown>>;
+	readonly resources: readonly MCP.SkillResourceRef[] | typeof MCP.DYNAMIC_SKILL_RESOURCES;
+}
 
 /**
  * Content binding for skills served over MCP (SEP-2640).
@@ -30,21 +42,26 @@ import { MCP } from './modelContextProtocol.js';
  * once something asks to read it.
  */
 export class McpSkillManifestRegistry {
-	private readonly _byServer = new Map<string, ResourceMap<MCP.SkillResourceRef>>();
+	private readonly _byServer = new Map<string, ResourceMap<IMcpSkillResourceCommitment>>();
 
 	/**
-	 * Records the manifests a server published, replacing whatever it
-	 * published before: a re-listed skill whose files changed must not be
-	 * verifiable against its previous digests.
+	 * Records the entries a server published, replacing whatever it published
+	 * before: a re-listed skill whose files or frontmatter changed must not be
+	 * verifiable against its previous commitment.
 	 *
 	 * `resolve` maps a skill URI as the server addresses it onto the
 	 * `mcp-resource://` URI a read arrives as.
 	 */
-	public setForServer(definitionId: string, manifests: Iterable<readonly MCP.SkillResourceRef[]>, resolve: (skillUri: string) => URI): void {
-		const map = new ResourceMap<MCP.SkillResourceRef>();
-		for (const manifest of manifests) {
-			for (const ref of manifest) {
-				map.set(resolve(ref.uri), ref);
+	public setForServer(definitionId: string, skills: Iterable<IMcpSkillCommitment>, resolve: (skillUri: string) => URI): void {
+		const map = new ResourceMap<IMcpSkillResourceCommitment>();
+		for (const skill of skills) {
+			const skillUri = resolve(skill.uri);
+			map.set(skillUri, { frontmatter: skill.frontmatter });
+			if (skill.resources !== MCP.DYNAMIC_SKILL_RESOURCES) {
+				for (const ref of skill.resources) {
+					const resource = resolve(ref.uri);
+					map.set(resource, { ...map.get(resource), resource: ref });
+				}
 			}
 		}
 		this._byServer.set(definitionId, map);
@@ -54,16 +71,24 @@ export class McpSkillManifestRegistry {
 		this._byServer.delete(definitionId);
 	}
 
+	public retainServers(definitionIds: ReadonlySet<string>): void {
+		for (const definitionId of this._byServer.keys()) {
+			if (!definitionIds.has(definitionId)) {
+				this._byServer.delete(definitionId);
+			}
+		}
+	}
+
 	/**
-	 * The commitment made for a resource, or `undefined` when none was — an
-	 * ordinary MCP resource, or a file of a skill whose `resources` is
-	 * {@link MCP.DYNAMIC_SKILL_RESOURCES} and so carries no integrity at all.
+	 * The commitment made for a resource, or `undefined` for an ordinary MCP
+	 * resource. Dynamic skill entry points still carry the published
+	 * frontmatter even though they have no byte-level resource commitment.
 	 */
-	public get(resource: URI): MCP.SkillResourceRef | undefined {
+	public get(resource: URI): IMcpSkillResourceCommitment | undefined {
 		for (const map of this._byServer.values()) {
-			const ref = map.get(resource);
-			if (ref) {
-				return ref;
+			const commitment = map.get(resource);
+			if (commitment) {
+				return commitment;
 			}
 		}
 		return undefined;
@@ -106,4 +131,70 @@ export async function verifySkillResource(content: Uint8Array, ref: MCP.SkillRes
 	}
 
 	return undefined;
+}
+
+/** Verifies that fetched `SKILL.md` frontmatter is exactly the entry's copy. */
+export function verifySkillFrontmatter(content: Uint8Array, expected: Readonly<Record<string, unknown>>): string | undefined {
+	const errors: YamlParseError[] = [];
+	const document = parseFrontMatter(new TextDecoder().decode(content), errors);
+	if (errors.length) {
+		return `frontmatter could not be parsed (${errors[0].message})`;
+	}
+	if (document?.header?.type !== 'map') {
+		return 'frontmatter is missing or is not a mapping';
+	}
+	return compareYamlValue(document.header, expected, 'frontmatter');
+}
+
+function compareYamlValue(actual: YamlNode, expected: unknown, path: string): string | undefined {
+	if (Array.isArray(expected)) {
+		if (actual.type !== 'sequence' || actual.items.length !== expected.length) {
+			return `${path} differs from the published entry`;
+		}
+		for (let index = 0; index < expected.length; index++) {
+			const failure = compareYamlValue(actual.items[index], expected[index], `${path}[${index}]`);
+			if (failure) {
+				return failure;
+			}
+		}
+		return undefined;
+	}
+
+	if (expected !== null && typeof expected === 'object') {
+		if (actual.type !== 'map') {
+			return `${path} differs from the published entry`;
+		}
+		const expectedRecord = expected as Readonly<Record<string, unknown>>;
+		const actualKeys = actual.properties.map(property => property.key.value);
+		const expectedKeys = Object.keys(expectedRecord);
+		if (actualKeys.length !== expectedKeys.length || expectedKeys.some(key => !actualKeys.includes(key))) {
+			return `${path} fields differ from the published entry`;
+		}
+		for (const property of actual.properties) {
+			const failure = compareYamlValue(property.value, expectedRecord[property.key.value], `${path}.${property.key.value}`);
+			if (failure) {
+				return failure;
+			}
+		}
+		return undefined;
+	}
+
+	if (actual.type !== 'scalar') {
+		return `${path} differs from the published entry`;
+	}
+	if (actual.format !== 'none') {
+		return typeof expected === 'string' && actual.value === expected ? undefined : `${path} differs from the published entry`;
+	}
+	if (actual.value === '~') {
+		return expected === null ? undefined : `${path} differs from the published entry`;
+	}
+	try {
+		const primitive = JSON.parse(actual.value);
+		if (primitive === null || typeof primitive === 'boolean' || typeof primitive === 'number') {
+			return Object.is(primitive, expected) ? undefined : `${path} differs from the published entry`;
+		}
+	} catch {
+		// Plain YAML strings are not necessarily JSON values.
+	}
+	return typeof expected === 'string' && actual.value === expected ? undefined : `${path} differs from the published entry`;
 }

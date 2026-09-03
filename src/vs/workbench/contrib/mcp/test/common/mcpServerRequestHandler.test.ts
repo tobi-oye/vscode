@@ -221,7 +221,7 @@ suite('Workbench - MCP - ServerRequestHandler', () => {
 	});
 
 	test('should paginate skills/list', async () => {
-		const requestPromise = handler.listSkills();
+		const requestPromise = handler.listSkillsWithCacheMetadata();
 
 		const listSkillsRequest = transport.getSentMessages()[2] as MCP.JSONRPCRequest;
 		transport.simulateReceiveMessage({
@@ -230,6 +230,7 @@ suite('Workbench - MCP - ServerRequestHandler', () => {
 			result: {
 				skills: [{ uri: 'skill://a/SKILL.md', frontmatter: { name: 'a', description: 'first' } }],
 				nextCursor: 'page2',
+				ttlMs: 60_000,
 			}
 		});
 
@@ -245,11 +246,12 @@ suite('Workbench - MCP - ServerRequestHandler', () => {
 			id: secondRequest.id,
 			result: {
 				skills: [{ uri: 'skill://b/SKILL.md', frontmatter: { name: 'b', description: 'second' } }],
+				ttlMs: 30_000,
 			}
 		});
 
-		const skills = await requestPromise;
-		assert.deepStrictEqual(skills.map(s => s.frontmatter.name), ['a', 'b']);
+		const result = await requestPromise;
+		assert.deepStrictEqual({ names: result.skills.map(s => s.frontmatter.name), ttlMs: result.ttlMs }, { names: ['a', 'b'], ttlMs: 30_000 });
 	});
 
 	test('should get a single skill by uri', async () => {

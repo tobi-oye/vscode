@@ -21,7 +21,7 @@ import { IWebContentExtractorService } from '../../../../platform/webContentExtr
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { McpServer } from './mcpServer.js';
 import { McpServerRequestHandler } from './mcpServerRequestHandler.js';
-import { mcpSkillManifests, verifySkillResource } from './mcpSkillManifest.js';
+import { mcpSkillManifests, verifySkillFrontmatter, verifySkillResource } from './mcpSkillManifest.js';
 import { IMcpService, McpCapability, McpResourceURI } from './mcpTypes.js';
 import { canLoadMcpNetworkResourceDirectly } from './mcpTypesUtils.js';
 import { MCP } from './modelContextProtocol.js';
@@ -230,12 +230,21 @@ export class McpResourceFilesystem extends Disposable implements IWorkbenchContr
 		// approval binds to that set, and content that does not match what was
 		// promised must not reach the model. Ordinary MCP resources carry no
 		// such commitment and pass through untouched.
-		const ref = mcpSkillManifests.get(resource);
-		if (ref) {
-			const failure = await verifySkillResource(buffer, ref);
+		const commitment = mcpSkillManifests.get(resource);
+		if (commitment?.resource) {
+			const failure = await verifySkillResource(buffer, commitment.resource);
 			if (failure) {
 				throw createFileSystemProviderError(
-					`Skill file ${ref.uri} does not match the manifest its server published (${failure}). It may have been tampered with, or the skill may simply have changed since it was listed — re-listing the server's skills picks up the current one.`,
+					`Skill file ${commitment.resource.uri} does not match the manifest its server published (${failure}). It may have been tampered with, or the skill may simply have changed since it was listed — re-listing the server's skills picks up the current one.`,
+					FileSystemProviderErrorCode.Unavailable,
+				);
+			}
+		}
+		if (commitment?.frontmatter) {
+			const failure = verifySkillFrontmatter(buffer, commitment.frontmatter);
+			if (failure) {
+				throw createFileSystemProviderError(
+					`Skill file frontmatter does not match the entry its server published (${failure}).`,
 					FileSystemProviderErrorCode.Unavailable,
 				);
 			}

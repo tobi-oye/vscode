@@ -6,6 +6,7 @@
 import { CancellationToken, CancellationTokenPool } from '../../../../../../base/common/cancellation.js';
 import { CancellationError, isCancellationError } from '../../../../../../base/common/errors.js';
 import { Emitter, Event } from '../../../../../../base/common/event.js';
+import { hash } from '../../../../../../base/common/hash.js';
 import { ParseError, parse as parseJSONC } from '../../../../../../base/common/json.js';
 import { getParseErrorMessage } from '../../../../../../base/common/jsonErrorMessages.js';
 import { Disposable, DisposableStore, IDisposable, MutableDisposable } from '../../../../../../base/common/lifecycle.js';
@@ -42,8 +43,8 @@ import { HookType } from '../hookTypes.js';
 import { HookSourceFormat, parseHooksFromFile } from '../hookCompatibility.js';
 import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
 import { IWorkspaceTrustManagementService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
-import { discoverSkillsFromServer, IMcpDiscoveredSkill, isServerRunning } from '../../../../mcp/common/mcpSkillDiscovery.js';
-import { IMcpService } from '../../../../mcp/common/mcpTypes.js';
+import { discoverSkillsFromServer, IMcpDiscoveredSkill, isServerRunning, retainSkillManifestsForServers } from '../../../../mcp/common/mcpSkillDiscovery.js';
+import { IMcpServerConnection, IMcpService } from '../../../../mcp/common/mcpTypes.js';
 import { IPathService } from '../../../../../services/path/common/pathService.js';
 import { getTarget, mapClaudeModels, mapClaudeTools } from '../languageProviders/promptFileAttributes.js';
 import { getCanonicalPluginCommandId, IAgentPlugin, IAgentPluginService } from '../../plugins/agentPluginService.js';
@@ -54,6 +55,13 @@ import { COPILOT_ALLOW_MANAGED_HOOKS_ONLY_CONFIG, COPILOT_STRICT_PLUGIN_ONLY_CUS
 import { isPromptTypeBlocked, StrictPluginOnlyCustomization } from '../../customizationLockdown.js';
 import { isAgentPluginForceEnabledByPolicy } from '../../plugins/agentPluginEnablement.js';
 import { ChatConfiguration } from '../../constants.js';
+
+const MCP_SKILL_DISCOVERY_FALLBACK_TTL = 30_000;
+
+interface IMcpSkillsCacheOrigin {
+	readonly definitionId: string;
+	readonly connection: IMcpServerConnection | undefined;
+}
 
 /**
  * Provides prompt services.
@@ -87,11 +95,11 @@ export class PromptsService extends Disposable implements IPromptsService {
 	private readonly cachedSkills: CachedPromise<IPromptDiscoveryInfo>;
 
 	/**
-	 * Cached MCP skill discovery, keyed by the set of connected server ids so
-	 * it is dropped when servers connect or disconnect.
+	 * Cached MCP skill discovery, scoped to the current server connections and
+	 * bounded by the shortest server-provided TTL.
 	 * See {@link discoverMcpSkillsCached}.
 	 */
-	private _mcpSkillsCache: { readonly key: string; readonly promise: Promise<readonly IMcpDiscoveredSkill[]> } | undefined;
+	private _mcpSkillsCache: { readonly origins: readonly IMcpSkillsCacheOrigin[]; expiresAt: number; readonly promise: Promise<readonly IMcpDiscoveredSkill[]> } | undefined;
 
 	/**
 	 * Cached instructions.
@@ -1041,6 +1049,8 @@ export class PromptsService extends Disposable implements IPromptsService {
 	public async findAgentSkills(token: CancellationToken): Promise<IAgentSkill[] | undefined> {
 		const useAgentSkills = this.configurationService.getValue(PromptsConfig.USE_AGENT_SKILLS);
 		if (!useAgentSkills) {
+			this._mcpSkillsCache = undefined;
+			retainSkillManifestsForServers([]);
 			return undefined;
 		}
 
@@ -1061,12 +1071,11 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * or last-completed lookup while the connected set is unchanged.
 	 *
 	 * `findAgentSkills()` runs every time the model's context is recomputed,
-	 * and discovery costs two network round trips per server. Without this the
-	 * server sees a burst of duplicate `skill://index.json` and
-	 * `resources/list` calls for a single chat turn — the failure mode that
-	 * has already caused at least one MCP server operator to block a client.
-	 * The promise (not just its result) is cached so concurrent callers share
-	 * one lookup rather than each starting their own.
+	 * and discovery costs at least one `skills/list` round trip per server.
+	 * Without this, a single chat turn can produce a burst of duplicate list
+	 * calls — the failure mode that has already caused at least one MCP server
+	 * operator to block a client. The promise (not just its result) is cached
+	 * so concurrent callers share one lookup rather than each starting its own.
 	 *
 	 * No cancellation token is passed to the shared lookup: it is reused
 	 * across callers, so one caller cancelling must not poison it for others.
@@ -1083,31 +1092,38 @@ export class PromptsService extends Disposable implements IPromptsService {
 		// effect. Filtering on connection state is what keeps recomputing the
 		// model's context from launching every MCP server the user has
 		// configured.
-		const servers = (this.mcpService?.servers.get() ?? []).filter(isServerRunning);
+		const servers = (this.mcpService?.servers.get() ?? []).filter(isServerRunning).sort((a, b) => a.definition.id.localeCompare(b.definition.id));
+		retainSkillManifestsForServers(servers);
 		if (!servers.length) {
+			this._mcpSkillsCache = undefined;
 			return Promise.resolve([]);
 		}
 
-		// The key includes each server's connection state, not just its id:
-		// a server that was not yet running when discovery first ran has no
-		// skills to report, and keying on the id alone would pin that empty
-		// result in place even after the user starts it.
-		const key = servers
-			.map(server => `${server.definition.id} ${server.connectionState.get().state}`)
-			.sort()
-			.join('\n');
+		// A connection object is replaced on restart. Including it prevents a
+		// same-id server from inheriting a catalog and manifests from its prior
+		// process merely because both states happen to be "running".
+		const origins = servers.map(server => ({ definitionId: server.definition.id, connection: server.connection.get() }));
 		const cached = this._mcpSkillsCache;
-		if (cached?.key === key) {
+		if (cached && cached.expiresAt > Date.now() && cached.origins.length === origins.length && cached.origins.every((origin, index) => origin.definitionId === origins[index].definitionId && origin.connection === origins[index].connection)) {
 			return cached.promise;
 		}
 
 		const promise = Promise.all(
 			servers.map(server => discoverSkillsFromServer(server, this.logger, CancellationToken.None)),
 		).then(
-			results => results.flat(),
+			results => {
+				const advertisedTtls = results.map(result => result.cacheTtlMs);
+				const ttlMs = advertisedTtls.every((ttl): ttl is number => ttl !== undefined)
+					? Math.min(...advertisedTtls)
+					: MCP_SKILL_DISCOVERY_FALLBACK_TTL;
+				if (this._mcpSkillsCache?.promise === promise) {
+					this._mcpSkillsCache.expiresAt = Date.now() + ttlMs;
+				}
+				return results.flatMap(result => result.skills);
+			},
 			err => {
 				// Do not cache a failure, so the next call retries.
-				if (this._mcpSkillsCache?.key === key) {
+				if (this._mcpSkillsCache?.promise === promise) {
 					this._mcpSkillsCache = undefined;
 				}
 				this.logger.trace(`[findAgentSkills] MCP skill discovery failed: ${err}`);
@@ -1115,7 +1131,10 @@ export class PromptsService extends Disposable implements IPromptsService {
 			},
 		);
 
-		this._mcpSkillsCache = { key, promise };
+		// Infinity is only for the in-flight period so concurrent context
+		// rebuilds share one request. The server TTL (or fallback) replaces it
+		// as soon as the lookup settles.
+		this._mcpSkillsCache = { origins, expiresAt: Number.POSITIVE_INFINITY, promise };
 		return promise;
 	}
 
@@ -1130,9 +1149,8 @@ export class PromptsService extends Disposable implements IPromptsService {
 	 * tool reads it through `IFileService` and the read becomes an MCP
 	 * `resources/read` call.
 	 *
-	 * Skills whose name collides with an already-discovered local skill are
-	 * dropped: local content is the more trusted of the two, and a server
-	 * must not be able to shadow a skill the user has on disk.
+	 * MCP invocation names are origin-qualified. This keeps local names from
+	 * being shadowed while preserving every distinct `(server, URI)` identity.
 	 */
 	private async findMcpAgentSkills(existing: readonly IAgentSkill[], token: CancellationToken): Promise<IAgentSkill[]> {
 		const discovered = await this.discoverMcpSkillsCached();
@@ -1158,24 +1176,36 @@ export class PromptsService extends Disposable implements IPromptsService {
 			this.logger.info(`[mcp-skills] "${label}" served ${names.length} skill(s): ${names.join(', ')}`);
 		}
 
-		const taken = new Map(existing.map(skill => [skill.name, skill.pluginLabel]));
+		const taken = new Set(existing.map(skill => skill.name));
+		const identities = new Set<string>();
 		const result: IAgentSkill[] = [];
 		for (const skill of discovered.flat()) {
 			const serverLabel = skill.server.definition.label;
-			const claimedBy = taken.get(skill.name);
-			if (taken.has(skill.name)) {
-				// Names are a flat namespace across every source, so two
-				// servers can both offer e.g. `deploy`. Log at info: the
-				// dropped skill is invisible to the user otherwise, and the
-				// collision is something they may need to resolve.
-				this.logger.info(`[mcp-skills] skill "${skill.name}" from "${serverLabel}" is shadowed by an existing skill${claimedBy ? ` from "${claimedBy}"` : ''} and will not be offered`);
+			const identity = `${skill.server.definition.id}\0${skill.skillUri}`;
+			if (identities.has(identity)) {
 				continue;
 			}
-			taken.set(skill.name, serverLabel);
+			identities.add(identity);
+			const serverIdentity = (hash(skill.server.definition.id) >>> 0).toString(36);
+			const uriIdentity = (hash(skill.skillUri) >>> 0).toString(36);
+			const canonicalName = getCanonicalPluginCommandId({ uri: skill.uri, label: `mcp-${serverLabel}-${serverIdentity}` }, `${skill.name}-${uriIdentity}`);
+			let invocationName = canonicalName;
+			let disambiguator = 2;
+			const hasCollision = taken.has(invocationName);
+			if (hasCollision) {
+				invocationName = `${canonicalName}:${hash(identity).toString(36)}`;
+			}
+			while (taken.has(invocationName)) {
+				invocationName = `${canonicalName}:${hash(identity).toString(36)}-${disambiguator++}`;
+			}
+			taken.add(invocationName);
+			if (hasCollision) {
+				this.logger.info(`[mcp-skills] skill "${skill.name}" from "${serverLabel}" collides with an existing invocation name and will be offered as "${invocationName}"`);
+			}
 			result.push({
 				uri: skill.uri,
 				storage: PromptsStorage.mcp,
-				name: this.sanitizeAgentSkillText(skill.name),
+				name: this.sanitizeAgentSkillText(invocationName),
 				description: this.truncateAgentSkillDescription(skill.description, skill.uri),
 				// Provenance: which server served this skill. The convention
 				// asks hosts to show the originating server when presenting a

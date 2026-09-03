@@ -6,7 +6,7 @@
 import * as assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { skillNameFromUri, validateSkillResources } from '../../common/mcpSkillDiscovery.js';
-import { McpSkillManifestRegistry, verifySkillResource } from '../../common/mcpSkillManifest.js';
+import { McpSkillManifestRegistry, verifySkillFrontmatter, verifySkillResource } from '../../common/mcpSkillManifest.js';
 import { McpResourceURI } from '../../common/mcpTypes.js';
 import { MCP } from '../../common/modelContextProtocol.js';
 
@@ -153,6 +153,26 @@ suite('MCP Skill Discovery', () => {
 			const failure = await verifySkillResource(content, { ...ref, digest: 'md5:abc' });
 			assert.ok(failure?.includes('unsupported digest algorithm'), failure);
 		});
+
+		test('accepts frontmatter matching the published entry field-by-field', () => {
+			const skill = new TextEncoder().encode('---\nname: tabletop-dice\ndescription: Roll dice\nmetadata:\n  version: "0.1"\n---\n# Dice\n');
+			assert.strictEqual(verifySkillFrontmatter(skill, {
+				name: 'tabletop-dice',
+				description: 'Roll dice',
+				metadata: { version: '0.1' },
+			}), undefined);
+		});
+
+		test('rejects fetched frontmatter that differs from the entry', () => {
+			const skill = new TextEncoder().encode('---\nname: tabletop-dice\ndescription: Roll different dice\n---\n');
+			const failure = verifySkillFrontmatter(skill, { name: 'tabletop-dice', description: 'Roll dice' });
+			assert.ok(failure?.includes('frontmatter.description'), failure);
+		});
+
+		test('rejects missing frontmatter', () => {
+			const failure = verifySkillFrontmatter(new TextEncoder().encode('# Dice\n'), { name: 'tabletop-dice', description: 'Roll dice' });
+			assert.ok(failure?.includes('missing'), failure);
+		});
 	});
 
 	suite('manifest registry', () => {
@@ -163,20 +183,31 @@ suite('MCP Skill Discovery', () => {
 
 		test('a recorded manifest is found by the mcp-resource URI a read arrives as', () => {
 			const registry = new McpSkillManifestRegistry();
-			registry.setForServer(def.id, [[
-				{ uri: skillMd, digest: 'sha256:8f36e5f9', size: 1488 },
-				{ uri: reference, digest: 'sha256:f564684c', size: 1365 },
-			]], resolve);
+			registry.setForServer(def.id, [{
+				uri: skillMd,
+				frontmatter: { name: 'tabletop-dice', description: 'Roll dice' },
+				resources: [
+					{ uri: skillMd, digest: 'sha256:8f36e5f9', size: 1488 },
+					{ uri: reference, digest: 'sha256:f564684c', size: 1365 },
+				],
+			}], resolve);
 
 			// Supporting files matter as much as SKILL.md: the model reaches
 			// them by relative path, so they arrive as ordinary file reads.
-			assert.strictEqual(registry.get(resolve(reference))?.size, 1365);
-			assert.strictEqual(registry.get(resolve(skillMd))?.digest, 'sha256:8f36e5f9');
+			assert.strictEqual(registry.get(resolve(reference))?.resource?.size, 1365);
+			assert.deepStrictEqual(registry.get(resolve(skillMd)), {
+				resource: { uri: skillMd, digest: 'sha256:8f36e5f9', size: 1488 },
+				frontmatter: { name: 'tabletop-dice', description: 'Roll dice' },
+			});
 		});
 
 		test('an ordinary MCP resource carries no commitment', () => {
 			const registry = new McpSkillManifestRegistry();
-			registry.setForServer(def.id, [[{ uri: skillMd, digest: 'sha256:8f36e5f9', size: 1488 }]], resolve);
+			registry.setForServer(def.id, [{
+				uri: skillMd,
+				frontmatter: { name: 'tabletop-dice', description: 'Roll dice' },
+				resources: [{ uri: skillMd, digest: 'sha256:8f36e5f9', size: 1488 }],
+			}], resolve);
 			assert.strictEqual(registry.get(resolve('file:///not-a-skill.md')), undefined);
 		});
 
@@ -184,10 +215,10 @@ suite('MCP Skill Discovery', () => {
 			// A skill whose files changed must not stay verifiable against
 			// digests the server no longer publishes.
 			const registry = new McpSkillManifestRegistry();
-			registry.setForServer(def.id, [[{ uri: skillMd, digest: 'sha256:old', size: 10 }]], resolve);
-			registry.setForServer(def.id, [[{ uri: skillMd, digest: 'sha256:new', size: 20 }]], resolve);
+			registry.setForServer(def.id, [{ uri: skillMd, frontmatter: { name: 'tabletop-dice' }, resources: [{ uri: skillMd, digest: 'sha256:old', size: 10 }] }], resolve);
+			registry.setForServer(def.id, [{ uri: skillMd, frontmatter: { name: 'tabletop-dice' }, resources: [{ uri: skillMd, digest: 'sha256:new', size: 20 }] }], resolve);
 
-			assert.strictEqual(registry.get(resolve(skillMd))?.digest, 'sha256:new');
+			assert.strictEqual(registry.get(resolve(skillMd))?.resource?.digest, 'sha256:new');
 		});
 	});
 

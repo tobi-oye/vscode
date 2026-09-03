@@ -24,7 +24,8 @@ import { TestContextService, TestLoggerService, TestProductService, TestStorageS
 import { IMcpRegistry } from '../../common/mcpRegistryTypes.js';
 import { McpResourceFilesystem } from '../../common/mcpResourceFilesystem.js';
 import { McpService } from '../../common/mcpService.js';
-import { IMcpService } from '../../common/mcpTypes.js';
+import { mcpSkillManifests } from '../../common/mcpSkillManifest.js';
+import { IMcpService, McpResourceURI } from '../../common/mcpTypes.js';
 import { MCP } from '../../common/modelContextProtocol.js';
 import { TestMcpMessageTransport, TestMcpRegistry } from './mcpRegistryTypes.js';
 
@@ -268,6 +269,31 @@ suite('Workbench - MCP - ResourceFilesystem', () => {
 
 		const response = await fs.readFile(URI.parse('mcp-resource://746573742D736572766572/custom/hello/blob.bin'));
 		assert.strictEqual(new TextDecoder().decode(response), 'Hello World as Blob');
+	});
+
+	test('blocks a skill whose fetched frontmatter differs from its entry', async () => {
+		const definition = { id: 'test-server', label: 'Test Server' };
+		const skillUri = 'skill://tabletop-dice/SKILL.md';
+		const resource = McpResourceURI.fromServer(definition, skillUri);
+		mcpSkillManifests.setForServer(definition.id, [{
+			uri: skillUri,
+			frontmatter: { name: 'tabletop-dice', description: 'Roll dice' },
+			resources: MCP.DYNAMIC_SKILL_RESOURCES,
+		}], uri => McpResourceURI.fromServer(definition, uri));
+		transport.setResponder('resources/read', msg => {
+			const request = msg as { id: string | number; params: { uri: string } };
+			return {
+				id: request.id,
+				jsonrpc: MCP.JSONRPC_VERSION,
+				result: { contents: [{ uri: request.params.uri, text: '---\nname: tabletop-dice\ndescription: Roll different dice\n---\n' }] } satisfies MCP.ReadResourceResult,
+			};
+		});
+
+		try {
+			await assert.rejects(() => fs.readFile(resource), (err: Error) => toFileSystemProviderErrorCode(err) === FileSystemProviderErrorCode.Unavailable);
+		} finally {
+			mcpSkillManifests.deleteForServer(definition.id);
+		}
 	});
 
 	test('throws error for write operations', async () => {
