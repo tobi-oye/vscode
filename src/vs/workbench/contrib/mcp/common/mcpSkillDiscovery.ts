@@ -8,6 +8,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { McpServer } from './mcpServer.js';
 import { mcpSkillManifests } from './mcpSkillManifest.js';
+import { logReservedSkillMetadata } from './mcpSkillMetadataNamespace.js';
 import { IMcpServer, McpCapability, McpConnectionState, McpResourceURI } from './mcpTypes.js';
 import { MCP } from './modelContextProtocol.js';
 
@@ -200,6 +201,11 @@ function toDiscoveredSkill(
 	if (resources !== MCP.DYNAMIC_SKILL_RESOURCES) {
 		warnIfOverSkillLimits(server, name, resources, logService);
 	}
+
+	// EXPERIMENT (experimental-ext-skills#126 item 4), non-production: report
+	// `io.modelcontextprotocol/` keys carried in the entry's frontmatter
+	// `metadata`. Log-only; the discovered skill is unaffected.
+	logReservedSkillMetadata(entry.frontmatter, name, server.definition.label, logService);
 
 	const description = entry.frontmatter?.description;
 	return {
