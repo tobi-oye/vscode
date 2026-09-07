@@ -148,6 +148,25 @@ suite('MCP Skill Metadata Namespace (experiment #126 item 4)', () => {
 			assert.strictEqual(log.lines.length, 1);
 			assert.ok(log.lines[0].startsWith('[trace]'));
 		});
+
+		test('an unrecognized key still fails verification when its value drifts', () => {
+			// Not understanding a key is not the same as not comparing it. The
+			// host has no semantics for this key and never will, but the entry
+			// promised one value and the file carries another, so the skill is
+			// not the one that was listed and must not load.
+			const served = { ...frontmatter, metadata: { 'io.modelcontextprotocol/unknown-test-key': 'something-else' } };
+			const failure = verifySkillFrontmatter(skillMd(served), frontmatter);
+			assert.ok(failure?.includes('frontmatter.metadata.io.modelcontextprotocol/unknown-test-key'), failure);
+		});
+
+		test('an unrecognized key still fails verification when the fetched file drops it', () => {
+			// The same rule in its other direction: a key the listing carried
+			// and the file does not is a difference, whether or not any host
+			// knows what the key means.
+			const served = { name: frontmatter.name, description: frontmatter.description };
+			const failure = verifySkillFrontmatter(skillMd(served), frontmatter);
+			assert.ok(failure?.includes('frontmatter'), failure);
+		});
 	});
 
 	suite('case 4: no metadata field', () => {
